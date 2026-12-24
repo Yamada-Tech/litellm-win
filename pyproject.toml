@@ -209,6 +209,14 @@ proxy-runtime = [
     "detect-secrets>=1.5.0,<2.0",
 ]
 
+# Runtime dependencies of the Windows tray launcher in windows_launcher/
+# (pystray + Pillow for the tray icon, pyyaml for litellm.config I/O).
+launcher = [
+    "pystray>=0.19.5",
+    "pillow>=10.0.0",
+    "pyyaml>=6.0.3,<7.0",
+]
+
 [project.scripts]
 litellm = "litellm_cli.main:proxy_server"
 lite = "litellm_cli.main:cli"
@@ -464,7 +472,6 @@ version_files = [
 
 [tool.pytest.ini_options]
 norecursedirs = ["*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "**/litellm/ui", "**/litellm/vscode-extension", "**/litellm/enterprise", "**/litellm/proxy-extras", "**/litellm/packaging", "**/litellm/rust", "**/litellm/scripts", "**/litellm/runtime"]
-pythonpath = ["litellm/scripts", "litellm/runtime"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 markers = [

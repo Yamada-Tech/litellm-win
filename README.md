@@ -8,7 +8,7 @@ Double-click `LiteLLMTray.exe` and LiteLLM Proxy starts on Windows 11 / 10. You 
 
 The exe does not bundle the Proxy itself. On first run it creates a `.venv` in the same folder, installs `litellm[proxy]` from PyPI, and starts the Proxy from there. If `.venv` already exists, it is reused and not reinstalled.
 
-This repository is a minimal layout derived from https://github.com/BerriAI/litellm that carries only the exe source and build config. The upstream original documentation is kept in [README_org.md](README_org.md).
+This repository is a fork of https://github.com/BerriAI/litellm that carries the full upstream `litellm/` tree plus the Windows tray launcher in `windows_launcher/`. The exe itself only bundles pystray and PIL. At runtime it builds `.venv` and installs the PyPI release of `litellm[proxy]`, so the Proxy the exe runs is the PyPI package, not this checkout. The upstream original documentation is kept in [README_org.md](README_org.md).
 
 ### How to run
 
@@ -23,7 +23,7 @@ Python and Rust are only needed for building.
 
 ```
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e ".[proxy]" pystray pillow pyinstaller
+.venv\Scripts\python.exe -m pip install -e ".[proxy,launcher]" pyinstaller
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath . windows_launcher\LiteLLMTray.spec
 ```
 
@@ -127,7 +127,10 @@ GUI でモデルと API キーを設定でき、閉じるボタンでトレイ�
 exe には LiteLLM Proxy 本体は同梱されていません。初回起動時に実行フォルダへ `.venv` を作り、PyPI から `litellm[proxy]` をインストールして Proxy を起動します。
 実行フォルダに `.venv` が既にある場合はそれを使い、再インストールはしません。
 
-本リポジトリは https://github.com/BerriAI/litellm を元にしており、exe のソースとビルド設定だけを持つ最小構成に整理しています。
+本リポジトリは https://github.com/BerriAI/litellm の fork で、upstream の `litellm/` ツリー全体と
+`windows_launcher/` の Windows トレイランチャーを含みます。exe 自体に同梱されるのは pystray と PIL のみで、
+実行時に `.venv` を作り PyPI 版の `litellm[proxy]` をインストールして起動します。つまり exe が動かす Proxy は
+このチェックアウトではなく PyPI のパッケージです。
 upstream のオリジナルドキュメントは [README_org.md](README_org.md) に残してあります。
 
 ### 動かし方
@@ -144,7 +147,7 @@ GUI に入力した内容が書き込まれるファイルです。
 
 ```
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e ".[proxy]" pystray pillow pyinstaller
+.venv\Scripts\python.exe -m pip install -e ".[proxy,launcher]" pyinstaller
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath . windows_launcher\LiteLLMTray.spec
 ```
 

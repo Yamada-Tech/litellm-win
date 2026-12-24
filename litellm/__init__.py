@@ -569,6 +569,7 @@ _key_management_system: Optional["KeyManagementSystem"] = None
 #### PII MASKING ####
 output_parse_pii: bool = False
 #############################################
+from litellm._version import version as __version__
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map, mark_litellm_import_complete
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
 
