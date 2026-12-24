@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -41,6 +41,10 @@ PROVIDERS: Final = ("gemini", "openai", "anthropic", LOCAL_PROVIDER, "other")
 NO_KEY_PLACEHOLDER: Final = "not-needed"
 
 
+class VenvError(RuntimeError):
+    pass
+
+
 def app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
@@ -57,28 +61,72 @@ def venv_python() -> Path:
     return venv_dir() / "bin" / "python"
 
 
+def _creation_flags() -> int:
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def _run_quiet(command: Sequence[str]) -> None:
+    subprocess.run(command, check=True, creationflags=_creation_flags(), capture_output=True)
+
+
+def create_venv() -> None:
+    _run_quiet([sys.executable, "-m", "venv", str(venv_dir())])
+
+
+def _pip_available(python: Path) -> bool:
+    try:
+        return (
+            subprocess.run(
+                [str(python), "-m", "pip", "--version"],
+                check=False,
+                creationflags=_creation_flags(),
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+    except OSError:
+        return False
+
+
+def ensure_pip(python: Path) -> None:
+    if _pip_available(python):
+        return
+    try:
+        _run_quiet([str(python), "-m", "ensurepip", "--upgrade"])
+    except subprocess.CalledProcessError as error:
+        raise VenvError(t("venv_ensurepip_failed", "en", code=error.returncode)) from error
+    except OSError as error:
+        raise VenvError(t("venv_ensurepip_failed_generic", "en", error=error)) from error
+    if not _pip_available(python):
+        raise VenvError(t("venv_ensurepip_missing", "en"))
+
+
+def install_runtime(python: Path) -> None:
+    try:
+        _run_quiet([str(python), "-m", "pip", "install", "--upgrade", "pip"])
+        _run_quiet([str(python), "-m", "pip", "install", "litellm[proxy]"])
+    except subprocess.CalledProcessError as error:
+        raise VenvError(t("venv_build_failed", "en", code=error.returncode)) from error
+    except OSError as error:
+        raise VenvError(t("venv_build_failed_generic", "en", error=error)) from error
+
+
 def ensure_venv() -> Path:
     python = venv_python()
     marker = venv_dir() / ".litellm-ready"
-    if marker.is_file() and python.is_file():
+    if marker.is_file() and python.is_file() and _pip_available(python):
         return python
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    if not python.is_file():
-        subprocess.run(
-            [sys.executable, "-m", "venv", str(venv_dir())],
-            check=True,
-            creationflags=flags,
-        )
-    subprocess.run(
-        [str(python), "-m", "pip", "install", "--upgrade", "pip"],
-        check=True,
-        creationflags=flags,
-    )
-    subprocess.run(
-        [str(python), "-m", "pip", "install", "litellm[proxy]"],
-        check=True,
-        creationflags=flags,
-    )
+    try:
+        if not python.is_file():
+            create_venv()
+        ensure_pip(python)
+        install_runtime(python)
+    except VenvError:
+        marker.unlink(missing_ok=True)
+        raise
+    except (subprocess.CalledProcessError, OSError) as error:
+        marker.unlink(missing_ok=True)
+        raise VenvError(t("venv_create_failed", "en", error=f"{type(error).__name__}: {error}")) from error
     marker.write_text("ok", encoding="utf-8")
     return python
 
@@ -88,6 +136,8 @@ def self_command() -> tuple[str, ...]:
 
 
 def venv_error_message(error: BaseException, lang: str) -> str:
+    if isinstance(error, VenvError):
+        return t("venv_build_failed_generic", lang, error=error)
     if isinstance(error, subprocess.CalledProcessError):
         return t("venv_build_failed", lang, code=error.returncode)
     if isinstance(error, OSError):
@@ -357,7 +407,7 @@ class ProxyProcess:
         env.update(load_dotenv_files((app_dir(),)))
         try:
             python = self_command()
-        except (subprocess.CalledProcessError, OSError) as error:
+        except (subprocess.CalledProcessError, OSError, VenvError) as error:
             raise RuntimeError(venv_error_message(error, settings.language)) from error
         command = [
             *python,

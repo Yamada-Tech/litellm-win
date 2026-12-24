@@ -1,13 +1,15 @@
-"""Tests for the launcher's config file handling. Run with: python -m unittest discover windows_launcher"""
+"""Tests for the launcher. Run with: python -m unittest discover windows_launcher"""
 
 from __future__ import annotations
 
 import http.server
 import json
+import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Final
 
 import litellm_tray as tray
 
@@ -200,6 +202,100 @@ class ConfigFileTest(unittest.TestCase):
             self.assertIn("ネットワーク外に公開", message)
         self.assertIn("LAN", wide)
         self.assertNotIn("LAN", loopback)
+
+
+class FakeVenv:
+    """Simulates a venv python with and without pip, driven through subprocess.run."""
+
+    def __init__(self, pip: bool) -> None:
+        self.pip = pip
+        self.calls: list[str] = []
+
+    def run(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        args: Final = [str(part) for part in command]
+        module: Final = args[args.index("-m") + 1]
+        self.calls.append(f"{module}:{args[-1]}")
+        probe: Final = module == "pip" and args[-1] == "--version"
+        if probe:
+            return subprocess.CompletedProcess(args, 0 if self.pip else 1, b"", b"No module named pip")
+        repair: Final = module == "ensurepip"
+        if repair:
+            self.pip = True
+            return subprocess.CompletedProcess(args, 0)
+        return subprocess.CompletedProcess(args, 0)
+
+
+class EnsureVenvTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._folder = tempfile.TemporaryDirectory()
+        self.base = Path(self._folder.name)
+        self.venv_python = self.base / ".venv" / "Scripts" / "python.exe"
+        self.venv_python.parent.mkdir(parents=True)
+        self.venv_python.write_bytes(b"")
+        original_dir: Final = tray.venv_dir
+        original_python: Final = tray.venv_python
+        tray.venv_dir = lambda: self.base / ".venv"
+        tray.venv_python = lambda: self.venv_python
+        self.addCleanup(setattr, tray, "venv_dir", original_dir)
+        self.addCleanup(setattr, tray, "venv_python", original_python)
+
+    def _patch_run(self, fake: FakeVenv) -> None:
+        real_run: Final = subprocess.run
+        subprocess.run = fake.run
+        self.addCleanup(setattr, subprocess, "run", real_run)
+
+    def test_recovers_pip_then_installs(self) -> None:
+        fake = FakeVenv(pip=False)
+        self._patch_run(fake)
+
+        result = tray.ensure_venv()
+
+        self.assertEqual(result, self.venv_python)
+        self.assertTrue((self.base / ".venv" / ".litellm-ready").is_file())
+        self.assertEqual(fake.calls, ["pip:--version", "ensurepip:--upgrade", "pip:--version", "pip:pip", "pip:litellm[proxy]"])
+
+    def test_pip_present_skips_ensurepip(self) -> None:
+        fake = FakeVenv(pip=True)
+        self._patch_run(fake)
+
+        tray.ensure_venv()
+
+        self.assertNotIn("ensurepip:--upgrade", fake.calls)
+        self.assertEqual(fake.calls, ["pip:--version", "pip:pip", "pip:litellm[proxy]"])
+
+    def test_stale_marker_with_missing_pip_is_rebuilt(self) -> None:
+        fake = FakeVenv(pip=False)
+        self._patch_run(fake)
+        (self.base / ".venv" / ".litellm-ready").write_text("ok", encoding="utf-8")
+
+        tray.ensure_venv()
+
+        self.assertIn("ensurepip:--upgrade", fake.calls)
+        self.assertTrue((self.base / ".venv" / ".litellm-ready").is_file())
+
+    def test_ensurepip_failure_raises_venv_error_and_clears_marker(self) -> None:
+        inner = FakeVenv(pip=False)
+
+        def failing_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            args: Final = [str(part) for part in command]
+            if "ensurepip" in args:
+                raise subprocess.CalledProcessError(1, args)
+            return inner.run(command, **kwargs)
+
+        original_run: Final = subprocess.run
+        subprocess.run = failing_run
+        self.addCleanup(setattr, subprocess, "run", original_run)
+        marker = self.base / ".venv" / ".litellm-ready"
+        marker.write_text("ok", encoding="utf-8")
+
+        with self.assertRaises(tray.VenvError):
+            tray.ensure_venv()
+
+        self.assertFalse(marker.is_file())
+
+    def test_venv_error_message_keeps_the_failed_stage(self) -> None:
+        message = tray.venv_error_message(tray.VenvError("pip: restore failed"), "en")
+        self.assertIn("pip", message)
 
 
 if __name__ == "__main__":
