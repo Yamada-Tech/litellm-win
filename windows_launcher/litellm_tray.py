@@ -835,8 +835,8 @@ class ProxyProcess:
 class Launcher:
     def __init__(self) -> None:
         self.dir: Final = app_dir()
-        self.log_path: Final = self.dir / LOG_NAME
         self.config_path: Final = ensure_config(self.dir)
+        self.log_path: Final = self.config_path.parent / LOG_NAME
         settings: Final = Settings.load(self.config_path)
         self.lang: Final = settings.language
         self.process = ProxyProcess()
@@ -916,15 +916,15 @@ class Launcher:
         ttk.Button(buttons, text=t("open_log", lang), command=self._open_log).pack(side="left")
 
         right = ttk.Frame(outer)
-        right.grid(row=0, column=1, sticky="nsew")
-        log_header = ttk.Frame(right)
-        log_header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(log_header, text=t("log_title", lang)).pack(side="left")
-        ttk.Button(log_header, text=t("log_clear", lang), command=self._clear_log).pack(side="right")
-        log_frame = ttk.Frame(right)
-        log_frame.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
+        right.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
         right.grid_rowconfigure(1, weight=1)
         right.grid_columnconfigure(0, weight=1)
+        ttk.Label(right, text=t("log_title", lang)).grid(row=0, column=0, sticky="w")
+        ttk.Button(right, text=t("log_clear", lang), command=self._clear_log).grid(row=0, column=1, sticky="e")
+        log_frame = ttk.Frame(right)
+        log_frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(4, 0))
+        log_frame.grid_rowconfigure(0, weight=1)
+        log_frame.grid_columnconfigure(0, weight=1)
         self.log_text = tk.Text(
             log_frame,
             height=20,
@@ -937,8 +937,8 @@ class Launcher:
         self.log_text.configure(yscrollcommand=scrollbar.set)
         self.log_text.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
-        log_frame.grid_rowconfigure(0, weight=1)
-        log_frame.grid_columnconfigure(0, weight=1)
+        self.log_text.insert("1.0", t("log_empty", lang))
+        self.log_text.configure(state="disabled")
 
     def _build_models_tab(self) -> None:
         lang = self.lang
