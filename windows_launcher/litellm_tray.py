@@ -493,6 +493,12 @@ def provider_display_name(provider: str, lang: str) -> str:
     return provider
 
 
+def prefix_model(provider: str, model: str) -> str:
+    if provider in ("gemini", "openai", "anthropic") and not model.startswith(f"{provider}/"):
+        return f"{provider}/{model}"
+    return model
+
+
 @dataclass(frozen=True, slots=True)
 class RouterSettings:
     routing_strategy: str = "simple-shuffle"
@@ -855,15 +861,25 @@ class Launcher:
         self.router_pre_call = tk.BooleanVar(value=False)
         self.fb_from = tk.StringVar()
         self.fb_to = tk.StringVar()
+        self._log_lines: deque[str] = deque(maxlen=500)
         self._build_form()
         self._refresh_rows()
+        self._start_log_tail()
 
     def _build_form(self) -> None:
         lang = self.lang
-        frame = ttk.Frame(self.root, padding=12)
-        frame.grid(sticky="nsew")
+        outer = ttk.Frame(self.root, padding=12)
+        outer.grid(row=0, column=0, sticky="nsew")
+        outer.grid_columnconfigure(0, weight=3)
+        outer.grid_columnconfigure(1, weight=2)
+        outer.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
 
-        grid = ttk.Frame(frame)
+        left = ttk.Frame(outer)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        grid = ttk.Frame(left)
         grid.grid(row=0, column=0, sticky="w")
         ttk.Label(grid, text=t("label_host", lang)).grid(row=0, column=0, sticky="w")
         ttk.Combobox(grid, textvariable=self.host, values=HOST_CHOICES, width=14).grid(row=0, column=1, sticky="w")
@@ -879,25 +895,50 @@ class Launcher:
             row=4, column=0, columnspan=2, sticky="w"
         )
 
-        self.config_label = ttk.Label(frame, text=t("config_label", lang, path=self.config_path))
+        self.config_label = ttk.Label(left, text=t("config_label", lang, path=self.config_path))
         self.config_label.grid(row=1, column=0, sticky="w", pady=(8, 0))
-        picker = ttk.Frame(frame)
+        picker = ttk.Frame(left)
         picker.grid(row=2, column=0, sticky="w")
         ttk.Button(picker, text=t("open_config", lang), command=self._open_config).pack(side="left", padx=6)
 
-        self.notebook = ttk.Notebook(frame)
+        self.notebook = ttk.Notebook(left)
         self.notebook.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
         self._build_models_tab()
         self._build_quota_tab()
         self._build_router_tab()
 
-        ttk.Label(frame, textvariable=self.status).grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(left, textvariable=self.status).grid(row=4, column=0, sticky="w", pady=(8, 0))
 
-        buttons = ttk.Frame(frame)
+        buttons = ttk.Frame(left)
         buttons.grid(row=5, column=0, sticky="w", pady=(8, 0))
         ttk.Button(buttons, text=t("save_and_start", lang), command=self.start).pack(side="left")
         ttk.Button(buttons, text=t("stop", lang), command=self.stop).pack(side="left", padx=6)
         ttk.Button(buttons, text=t("open_log", lang), command=self._open_log).pack(side="left")
+
+        right = ttk.Frame(outer)
+        right.grid(row=0, column=1, sticky="nsew")
+        log_header = ttk.Frame(right)
+        log_header.grid(row=0, column=0, sticky="ew")
+        ttk.Label(log_header, text=t("log_title", lang)).pack(side="left")
+        ttk.Button(log_header, text=t("log_clear", lang), command=self._clear_log).pack(side="right")
+        log_frame = ttk.Frame(right)
+        log_frame.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
+        right.grid_rowconfigure(1, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+        self.log_text = tk.Text(
+            log_frame,
+            height=20,
+            width=50,
+            wrap="none",
+            state="disabled",
+            font=("Consolas", 9),
+        )
+        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        log_frame.grid_rowconfigure(0, weight=1)
+        log_frame.grid_columnconfigure(0, weight=1)
 
     def _build_models_tab(self) -> None:
         lang = self.lang
@@ -1120,6 +1161,49 @@ class Launcher:
         except Exception:
             poller.on_snapshot(())
 
+    def _clear_log(self) -> None:
+        self._log_lines.clear()
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _append_log(self, message: str) -> None:
+        self._log_lines.append(message)
+        self.root.after(0, lambda: self._render_log())
+
+    def _render_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.insert("1.0", "\n".join(self._log_lines))
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _start_log_tail(self) -> None:
+        threading.Thread(target=self._log_tail_worker, daemon=True).start()
+
+    def _log_tail_worker(self) -> None:
+        pos = 0
+        if self.log_path.is_file():
+            pos = self.log_path.stat().st_size
+        while True:
+            if not self.log_path.is_file():
+                time.sleep(1)
+                continue
+            stat = self.log_path.stat()
+            if stat.st_size < pos:
+                pos = 0
+            if stat.st_size == pos:
+                time.sleep(1)
+                continue
+            with self.log_path.open("r", encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            for line in chunk.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    self._append_log(stripped)
+
     def _on_language_changed(self) -> None:
         lang = self.language.get()
         if lang not in LANGUAGES:
@@ -1158,6 +1242,8 @@ class Launcher:
         window = tk.Toplevel(self.root)
         window.title(t("add_window_title", lang))
         window.transient(self.root)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_columnconfigure(1, weight=1)
 
         provider = tk.StringVar(value="gemini")
         name = tk.StringVar()
@@ -1195,6 +1281,17 @@ class Launcher:
         provider_box.bind("<<ComboboxSelected>>", lambda _event: show_provider_fields())
 
         ttk.Entry(key_row, textvariable=api_key, width=36).pack(side="left")
+        check_vars: dict[str, tk.BooleanVar] = {}
+        fetched_models: list[str] = []
+
+        def toggle_all() -> None:
+            new_state = not all(var.get() for var in check_vars.values()) if check_vars else True
+            for var in check_vars.values():
+                var.set(new_state)
+            _bind_check_tags()
+
+        ttk.Button(key_row, text="All", width=4, command=toggle_all).pack(side="left", padx=(2, 0))
+
         fetch_button = ttk.Button(
             key_row,
             text=t("fetch_models", lang),
@@ -1205,6 +1302,9 @@ class Launcher:
                 fetch_button,
                 hint,
                 model_box,
+                check_tree,
+                check_vars,
+                fetched_models,
             ),
         )
         fetch_button.pack(side="left", padx=4)
@@ -1219,17 +1319,79 @@ class Launcher:
 
         status = ttk.Label(window, textvariable=hint)
         status.grid(row=5, column=1, sticky="w", padx=8)
+
+        rotate_frame = ttk.Frame(window)
+        rotate_frame.grid(row=6, column=0, columnspan=2, sticky="nsew", padx=8, pady=(8, 0))
+        ttk.Label(rotate_frame, text=t("rotate_models", lang)).pack(anchor="w")
+        ttk.Label(rotate_frame, text=t("rotate_hint", lang), foreground="gray").pack(anchor="w", pady=(0, 4))
+
+        check_container = ttk.Frame(rotate_frame)
+        check_container.pack(fill="both", expand=True)
+        check_tree = ttk.Treeview(check_container, columns=("model",), show="tree", height=8)
+        check_scroll = ttk.Scrollbar(check_container, orient="vertical", command=check_tree.yview)
+        check_tree.configure(yscrollcommand=check_scroll.set)
+        check_tree.pack(side="left", fill="both", expand=True)
+        check_scroll.pack(side="right", fill="y")
+
+        group_frame = ttk.Frame(rotate_frame)
+        group_frame.pack(fill="x", pady=(4, 0))
+        ttk.Label(group_frame, text=t("rotate_group_name", lang)).pack(side="left")
+        group_name = tk.StringVar()
+        ttk.Entry(group_frame, textvariable=group_name, width=30).pack(side="left", padx=6)
+
         provider.set(provider_display_name("gemini", lang))
         show_provider_fields()
+
+        def _bind_check_tags() -> None:
+            for model, var in check_vars.items():
+                check_tree.item(model, tags=("checked",) if var.get() else ("unchecked",))
+
+        check_tree.tag_configure("checked", foreground="green")
+        check_tree.tag_configure("unchecked", foreground="gray")
+
+        def _on_tree_click(event: tk.Event) -> None:
+            item = check_tree.identify_row(event.y)
+            if not item or item not in check_vars:
+                return
+            check_vars[item].set(not check_vars[item].get())
+            _bind_check_tags()
+
+        check_tree.bind("<Button-1>", _on_tree_click)
 
         def commit() -> None:
             model_name: Final = name.get().strip()
             provider_model_name: Final = provider_model.get().strip()
             key: Final = api_key.get().strip()
+            local: Final = provider_key(provider.get()) == LOCAL_PROVIDER
+            prov_key: Final = provider_key(provider.get())
+
+            checked = [m for m, var in check_vars.items() if var.get()]
+
+            if checked:
+                group: Final = group_name.get().strip() or model_name or f"{prov_key}-group"
+                new_rows: list[Deployment] = []
+                for model in checked:
+                    bare = model.split("/", 1)[1] if "/" in model else model
+                    row_model = prefix_model(prov_key, bare)
+                    row_name = f"{group}-{bare}"
+                    if local:
+                        try:
+                            row = local_deployment(row_name, row_model, key, base_url.get(), lang)
+                        except ValueError as error:
+                            messagebox.showerror(t("label_base_url", lang), str(error), parent=window)
+                            return
+                    else:
+                        row = Deployment(row_name, row_model, key)
+                    new_rows.append(row)
+                existing = read_deployments(self.config_path)
+                write_deployments(self.config_path, existing + tuple(new_rows))
+                window.destroy()
+                self._refresh_rows()
+                return
+
             if not model_name or not provider_model_name:
                 messagebox.showerror(t("key_input_title", lang), t("error_required", lang), parent=window)
                 return
-            local: Final = provider_key(provider.get()) == LOCAL_PROVIDER
             try:
                 row = (
                     local_deployment(model_name, provider_model_name, key, base_url.get(), lang)
@@ -1239,17 +1401,13 @@ class Launcher:
             except ValueError as error:
                 messagebox.showerror(t("label_base_url", lang), str(error), parent=window)
                 return
-            prov_key = provider_key(provider.get())
-            if not local and prov_key in ("gemini", "openai", "anthropic"):
-                prefix = f"{prov_key}/"
-                if not row.model.startswith(prefix):
-                    row = Deployment(row.model_name, f"{prefix}{row.model}", row.api_key, row.api_base)
+            row = Deployment(row.model_name, prefix_model(prov_key, row.model), row.api_key, row.api_base)
             rows = read_deployments(self.config_path)
             write_deployments(self.config_path, rows + (row,))
             window.destroy()
             self._refresh_rows()
 
-        ttk.Button(window, text=t("add", lang), command=commit).grid(row=6, column=1, sticky="e", padx=8, pady=8)
+        ttk.Button(window, text=t("add", lang), command=commit).grid(row=7, column=1, sticky="e", padx=8, pady=8)
 
     def _fill_models(
         self,
@@ -1259,6 +1417,9 @@ class Launcher:
         button: ttk.Button,
         hint: tk.StringVar,
         model_box: ttk.Combobox,
+        check_tree: ttk.Treeview,
+        check_vars: dict[str, tk.BooleanVar],
+        fetched_models: list[str],
     ) -> None:
         lang = self.lang
         if not api_key and provider != LOCAL_PROVIDER:
@@ -1285,6 +1446,19 @@ class Launcher:
             self.root.after(0, done)
             self.root.after(0, lambda: hint.set(t("fetch_success", lang, count=len(names))))
             self.root.after(0, lambda: model_box.configure(values=names))
+            self.root.after(0, lambda: _populate_check_tree(models))
+
+        def _populate_check_tree(models: tuple[str, ...]) -> None:
+            for item in check_tree.get_children():
+                check_tree.delete(item)
+            check_vars.clear()
+            fetched_models.clear()
+            for model in models:
+                var = tk.BooleanVar(value=False)
+                check_vars[model] = var
+                fetched_models.append(model)
+                short = model.split("/", 1)[1] if "/" in model else model
+                check_tree.insert("", "end", iid=model, text=f"  {short}")
 
         threading.Thread(target=worker, daemon=True).start()
 

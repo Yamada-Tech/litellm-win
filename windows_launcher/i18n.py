@@ -120,6 +120,13 @@ _STRINGS: Final = MappingProxyType(
                 "label_rpd": "RPD",
                 "cap_hint": "Deployment caps live in the model row dialog. Aim for 80-90% of the measured free tier",
                 "hint_caps_in_model_dialog": "deployment caps are edited in the model row dialog",
+                "log_title": "Activity log",
+                "log_clear": "Clear",
+                "log_empty": "No log entries yet",
+                "rotate_models": "Rotate checked models (avoid token exhaustion)",
+                "rotate_hint": "Checked models are added together as a rotating group. LiteLLM router cycles through them on 429",
+                "rotate_group_name": "Model group name",
+                "rotate_add": "Add checked models",
             }
         ),
         "ja": MappingProxyType(
@@ -232,6 +239,13 @@ _STRINGS: Final = MappingProxyType(
                 "label_rpd": "RPD",
                 "cap_hint": "deployment の cap はモデル行ダイアログで編集します。実測無料枠の 8〜9 割を目安に",
                 "hint_caps_in_model_dialog": "deployment の cap はモデル行ダイアログで編集します",
+                "log_title": "動作ログ",
+                "log_clear": "クリア",
+                "log_empty": "ログはまだありません",
+                "rotate_models": "チェックしたモデルをローテーション (トークン枯渇回避)",
+                "rotate_hint": "チェックしたモデルがまとめてローテーショングループとして追加されます。LiteLLM router が 429 時に自動で切り替えます",
+                "rotate_group_name": "モデルグループ名",
+                "rotate_add": "チェックしたモデルを追加",
             }
         ),
     }
