@@ -252,7 +252,17 @@ class EnsureVenvTest(unittest.TestCase):
 
         self.assertEqual(result, self.venv_python)
         self.assertTrue((self.base / ".venv" / ".litellm-ready").is_file())
-        self.assertEqual(fake.calls, ["pip:--version", "ensurepip:--upgrade", "pip:--version", "pip:pip", "pip:litellm[proxy]"])
+        self.assertEqual(
+            fake.calls,
+            [
+                "pip:--version",
+                "ensurepip:--upgrade",
+                "pip:--version",
+                "pip:pip",
+                "pip:litellm[proxy]",
+                "pip:prometheus_client",
+            ],
+        )
 
     def test_pip_present_skips_ensurepip(self) -> None:
         fake = FakeVenv(pip=True)
@@ -261,7 +271,7 @@ class EnsureVenvTest(unittest.TestCase):
         tray.ensure_venv()
 
         self.assertNotIn("ensurepip:--upgrade", fake.calls)
-        self.assertEqual(fake.calls, ["pip:--version", "pip:pip", "pip:litellm[proxy]"])
+        self.assertEqual(fake.calls, ["pip:--version", "pip:pip", "pip:litellm[proxy]", "pip:prometheus_client"])
 
     def test_stale_marker_with_missing_pip_is_rebuilt(self) -> None:
         fake = FakeVenv(pip=False)
@@ -296,6 +306,239 @@ class EnsureVenvTest(unittest.TestCase):
     def test_venv_error_message_keeps_the_failed_stage(self) -> None:
         message = tray.venv_error_message(tray.VenvError("pip: restore failed"), "en")
         self.assertIn("pip", message)
+
+
+METRICS_FIXTURE: Final = (
+    "# HELP litellm_deployment_state Deployment state\n"
+    "# TYPE litellm_deployment_state gauge\n"
+    'litellm_deployment_state{litellm_model_name="gemini/gemini-3.5-flash-lite",'
+    'model_id="abc123",api_base="",api_provider="gemini"} 2.0\n'
+    'litellm_deployment_cooled_down_total{litellm_model_name="gemini/gemini-3.5-flash-lite",'
+    'model_id="abc123",api_base="",api_provider="gemini",exception_status="429"} 3.0\n'
+    'litellm_deployment_success_responses_total{model_group="gemini-3.5-flash-lite",'
+    'model_id="abc123",litellm_model_name="gemini/gemini-3.5-flash-lite"} 10.0\n'
+    'litellm_deployment_failure_responses_total{model_group="gemini-3.5-flash-lite",'
+    'model_id="abc123",exception_status="429"} 2.0\n'
+    'litellm_remaining_requests_metric{model_group="gemini-3.5-flash-lite",'
+    'model_id="abc123",api_provider="gemini"} 900.0\n'
+    'litellm_remaining_tokens_metric{model_group="gemini-3.5-flash-lite",'
+    'model_id="abc123",api_provider="gemini"} 220000.0\n'
+    'litellm_deployment_state{litellm_model_name="gemini/gemini-3.5-flash-lite",model_id="def456"} 0.0\n'
+)
+
+
+class ParseMetricsTest(unittest.TestCase):
+    def test_extracts_deployment_series(self) -> None:
+        sample = tray.parse_metrics(METRICS_FIXTURE)
+        self.assertEqual(sample.state, {"abc123": 2, "def456": 0})
+        self.assertEqual(sample.cooled_429, {"abc123": 3})
+        self.assertEqual(sample.success, {"abc123": 10})
+        self.assertEqual(sample.failure, {"abc123": 2})
+        self.assertEqual(sample.group_remaining, {"gemini-3.5-flash-lite": (900, 220000)})
+
+    def test_tolerates_missing_labels_and_garbage(self) -> None:
+        sample = tray.parse_metrics(
+            "# HELP x\n"
+            "# TYPE x gauge\n"
+            "litellm_deployment_state{litellm_model_name=\"gemini/x\"} 2.0\n"
+            "litellm_deployment_success_responses_total{model_id=\"abc\"} not-a-number\n"
+            "totally broken line {{{\n"
+            "litellm_spend_metric{model_id=\"abc\"} 5.0\n"
+            "litellm_deployment_success_responses_total{model_id=\"abc\"} 4.0\n"
+        )
+        self.assertEqual(sample.state, {})
+        self.assertEqual(sample.success, {"abc": 4})
+        self.assertEqual(sample.cooled_429, {})
+
+
+class RpmWindowTest(unittest.TestCase):
+    def test_estimate_reset_and_clamp(self) -> None:
+        window = tray.RpmWindow()
+        self.assertEqual(window.record("d1", 5, 1000.0), 0)
+        self.assertEqual(window.record("d1", 8, 1030.0), 3)
+        self.assertEqual(window.record("d1", 2, 1031.0), 0)
+        self.assertEqual(window.record("d1", 6, 1032.0), 4)
+
+        evicting = tray.RpmWindow()
+        evicting.record("d2", 5, 1000.0)
+        self.assertEqual(evicting.record("d2", 9, 1061.0), 0)
+
+        rows = tray.build_quota_rows(
+            (tray.ModelEndpoint("d1", "g", "m", "k", rpm=4, tpm=None, rpd=None),),
+            tray.MetricsSample(
+                state={"d1": 0},
+                cooled_429={},
+                success={"d1": 9},
+                failure={},
+                group_remaining={},
+            ),
+            window,
+            tray.DailyWindow(),
+            1032.0,
+            "2026-01-01",
+        )
+        self.assertEqual(rows[0].rpm_left, 0)
+
+
+class DailyWindowTest(unittest.TestCase):
+    def test_resets_on_new_utc_day(self) -> None:
+        window = tray.DailyWindow()
+        self.assertEqual(window.record("d1", 10, "2026-01-01"), 0)
+        self.assertEqual(window.record("d1", 15, "2026-01-01"), 5)
+        self.assertEqual(window.record("d1", 4, "2026-01-02"), 0)
+        self.assertEqual(window.record("d1", 7, "2026-01-02"), 3)
+
+
+class RouterSettingsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._folder = tempfile.TemporaryDirectory()
+        self.path = Path(self._folder.name) / "litellm.config"
+
+    def tearDown(self) -> None:
+        self._folder.cleanup()
+
+    def test_roundtrip_preserves_handwritten_keys(self) -> None:
+        self.path.write_text(
+            "host: 127.0.0.1\n"
+            "router_settings:\n"
+            "  num_retries: 3\n"
+            "  some_handwritten_key: keep-me\n"
+            "  retry_policy:\n"
+            "    RateLimitErrorRetries: 1\n"
+            "    TimeoutErrorRetries: 2\n"
+            "  fallbacks:\n"
+            "    - flash:\n"
+            "        - flash-lite\n",
+            encoding="utf-8",
+        )
+        settings = tray.read_router_settings(self.path)
+        self.assertEqual(settings, tray.RouterSettings(num_retries=3, fallbacks=(("flash", ("flash-lite",)),)))
+
+        tray.write_router_settings(self.path, settings)
+        again = tray.read_router_settings(self.path)
+        self.assertEqual(again, settings)
+
+        raw = tray.load_yaml(self.path)
+        self.assertEqual(raw["router_settings"]["some_handwritten_key"], "keep-me")
+        self.assertEqual(raw["router_settings"]["retry_policy"]["TimeoutErrorRetries"], 2)
+        self.assertEqual(raw["host"], "127.0.0.1")
+
+    def test_pre_call_check_toggle(self) -> None:
+        tray.write_router_settings(
+            self.path, tray.RouterSettings(enforce_model_rate_limits=True, fallbacks=(("a", ("b",)),))
+        )
+        raw = tray.load_yaml(self.path)
+        self.assertEqual(raw["router_settings"]["optional_pre_call_checks"], ["enforce_model_rate_limits"])
+        self.assertEqual(tray.read_router_settings(self.path).enforce_model_rate_limits, True)
+
+        tray.write_router_settings(self.path, tray.RouterSettings(enforce_model_rate_limits=False))
+        raw = tray.load_yaml(self.path)
+        self.assertNotIn("optional_pre_call_checks", raw["router_settings"])
+        self.assertEqual(tray.read_router_settings(self.path).enforce_model_rate_limits, False)
+
+
+class DeploymentCapsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._folder = tempfile.TemporaryDirectory()
+        self.path = Path(self._folder.name) / "litellm.config"
+
+    def tearDown(self) -> None:
+        self._folder.cleanup()
+
+    def test_caps_roundtrip_and_omission(self) -> None:
+        capped = tray.Deployment("flash", "gemini/gemini-3.5-flash-lite", "os.environ/K1", "", 13, 225000, 900)
+        plain = tray.Deployment("plain", "gemini/gemini-flash-lite", "os.environ/K2")
+        tray.write_deployments(self.path, (capped, plain))
+        self.assertEqual(tray.read_deployments(self.path), (capped, plain))
+
+        params = tray.load_yaml(self.path)["model_list"][0]["litellm_params"]
+        self.assertEqual((params["rpm"], params["tpm"], params["rpd"]), (13, 225000, 900))
+        self.assertNotIn("rpm", tray.load_yaml(self.path)["model_list"][1]["litellm_params"])
+
+    def test_positional_construction_keeps_defaults(self) -> None:
+        row = tray.Deployment("a", "b", "c")
+        self.assertEqual((row.api_base, row.rpm, row.tpm, row.rpd), ("", None, None, None))
+
+
+class QuotaHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/metrics":
+            payload = METRICS_FIXTURE.encode()
+        else:
+            payload = json.dumps(
+                {
+                    "data": [
+                        {
+                            "model_name": "gemini-3.5-flash-lite",
+                            "litellm_params": {
+                                "model": "gemini/gemini-3.5-flash-lite",
+                                "api_key": "os.environ/GEMINI_API_KEY_3",
+                                "rpm": 13,
+                                "tpm": 225000,
+                                "rpd": 900,
+                            },
+                            "model_info": {"id": "abc123"},
+                        }
+                    ]
+                }
+            ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class QuotaPollerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), QuotaHandler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_poll_produces_expected_rows(self) -> None:
+        captured: list[tuple[tray.QuotaRow, ...]] = []
+        poller = tray.QuotaPoller(
+            self.port,
+            "",
+            (
+                tray.Deployment(
+                    "gemini-3.5-flash-lite",
+                    "gemini/gemini-3.5-flash-lite",
+                    "os.environ/GEMINI_API_KEY_3",
+                    "",
+                    13,
+                    225000,
+                    900,
+                ),
+            ),
+            threading.Event(),
+            captured.append,
+        )
+        rows = poller.poll()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row.key_label, "GEMINI_API_KEY_3")
+        self.assertEqual(row.model_group, "gemini-3.5-flash-lite")
+        self.assertEqual(row.state, "state_outage")
+        self.assertEqual(row.rpm_cap, 13)
+        self.assertEqual(row.cooled_429, 3)
+        self.assertEqual(row.ok_fail, (10, 2))
+        self.assertEqual(row.group_left, 900)
+        self.assertEqual(row.rpd_cap, 900)
+
+    def test_run_loop_delivers_snapshot(self) -> None:
+        captured: list[tuple[tray.QuotaRow, ...]] = []
+        stop = threading.Event()
+        poller = tray.QuotaPoller(self.port, "", (), stop, lambda rows: (captured.append(rows), stop.set()))
+        poller.run()
+        self.assertEqual(len(captured), 1)
 
 
 if __name__ == "__main__":

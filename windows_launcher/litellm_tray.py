@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import messagebox, ttk
 from types import MappingProxyType
@@ -39,6 +43,29 @@ STARTUP_VALUE: Final = "LiteLLMProxyTray"
 LOCAL_PROVIDER: Final = "local"
 PROVIDERS: Final = ("gemini", "openai", "anthropic", LOCAL_PROVIDER, "other")
 NO_KEY_PLACEHOLDER: Final = "not-needed"
+
+QUOTA_POLL_INTERVAL_SECONDS: Final = 15
+MODEL_INFO_REFRESH_SECONDS: Final = 300
+RPM_WINDOW_SECONDS: Final = 60.0
+ROUTER_STRATEGIES: Final = ("simple-shuffle", "least-busy", "usage-based-routing", "latency-based-routing")
+ENFORCE_MODEL_RATE_LIMITS: Final = "enforce_model_rate_limits"
+
+METRIC_LINE: Final = re.compile(r"^(?P<name>[\w:]+)(?:\{(?P<labels>[^}]*)\})?\s+(?P<value>[-+0-9.eEnaN]+)\s*$")
+LABEL_PAIR: Final = re.compile(r'(?P<key>[a-zA-Z_][a-zA-Z0-9_]*)="(?P<value>(?:[^"\\]|\\.)*)"')
+DEPLOYMENT_METRICS: Final = frozenset(
+    {
+        "litellm_deployment_state",
+        "litellm_deployment_cooled_down",
+        "litellm_deployment_success_responses",
+        "litellm_deployment_failure_responses",
+        "litellm_deployment_rpm_limit",
+        "litellm_deployment_tpm_limit",
+        "litellm_remaining_requests_metric",
+        "litellm_remaining_tokens_metric",
+    }
+)
+STATE_LABELS: Final = MappingProxyType({0: "state_healthy", 1: "state_cooldown", 2: "state_outage"})
+UNKNOWN: Final = "—"
 
 
 class VenvError(RuntimeError):
@@ -105,6 +132,7 @@ def install_runtime(python: Path) -> None:
     try:
         _run_quiet([str(python), "-m", "pip", "install", "--upgrade", "pip"])
         _run_quiet([str(python), "-m", "pip", "install", "litellm[proxy]"])
+        _run_quiet([str(python), "-m", "pip", "install", "prometheus_client"])
     except subprocess.CalledProcessError as error:
         raise VenvError(t("venv_build_failed", "en", code=error.returncode)) from error
     except OSError as error:
@@ -242,6 +270,19 @@ class Deployment:
     model: str
     api_key: str
     api_base: str = ""
+    rpm: int | None = None
+    tpm: int | None = None
+    rpd: int | None = None
+
+
+def _cap_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
 
 
 def read_deployments(config_path: Path) -> tuple[Deployment, ...]:
@@ -259,6 +300,9 @@ def read_deployments(config_path: Path) -> tuple[Deployment, ...]:
                 str(params.get("model", "")),
                 str(params.get("api_key", "")),
                 str(params.get("api_base", "")),
+                _cap_int(params.get("rpm")),
+                _cap_int(params.get("tpm")),
+                _cap_int(params.get("rpd")),
             )
         )
     return tuple(rows)
@@ -274,7 +318,71 @@ def deployment_entry(row: Deployment) -> dict[str, object]:
     params: dict[str, object] = {"model": row.model, "api_key": row.api_key}
     if row.api_base:
         params["api_base"] = row.api_base
+    for name, value in (("rpm", row.rpm), ("tpm", row.tpm), ("rpd", row.rpd)):
+        if value is not None:
+            params[name] = value
     return {"model_name": row.model_name, "litellm_params": params}
+
+
+def read_router_settings(config_path: Path) -> "RouterSettings":
+    raw = load_yaml(config_path).get("router_settings")
+    if not isinstance(raw, dict):
+        raw = {}
+    retry_policy = raw.get("retry_policy")
+    if not isinstance(retry_policy, dict):
+        retry_policy = {}
+    checks = raw.get("optional_pre_call_checks")
+    if not isinstance(checks, list):
+        checks = []
+    fallback_rows: list[tuple[str, tuple[str, ...]]] = []
+    raw_fallbacks = raw.get("fallbacks")
+    if isinstance(raw_fallbacks, list):
+        for item in raw_fallbacks:
+            if not isinstance(item, dict):
+                continue
+            for group, targets in item.items():
+                if isinstance(targets, str):
+                    targets = [targets]
+                if isinstance(targets, list):
+                    fallback_rows.append((str(group), tuple(str(target) for target in targets)))
+    return RouterSettings(
+        routing_strategy=str(raw.get("routing_strategy", "simple-shuffle")),
+        num_retries=int(raw.get("num_retries", 1)),
+        rate_limit_retries=int(retry_policy.get("RateLimitErrorRetries", 1)),
+        allowed_fails=int(raw.get("allowed_fails", 2)),
+        cooldown_time=int(raw.get("cooldown_time", 60)),
+        enforce_model_rate_limits=ENFORCE_MODEL_RATE_LIMITS in checks,
+        fallbacks=tuple(fallback_rows),
+    )
+
+
+def write_router_settings(config_path: Path, settings: "RouterSettings") -> None:
+    data = load_yaml(config_path)
+    raw = data.get("router_settings")
+    if not isinstance(raw, dict):
+        raw = {}
+    updated: dict[str, object] = dict(raw)
+    updated["routing_strategy"] = settings.routing_strategy
+    updated["num_retries"] = settings.num_retries
+    retry_policy = updated.get("retry_policy")
+    known_retries: Final = retry_policy if isinstance(retry_policy, dict) else {}
+    updated["retry_policy"] = {**known_retries, "RateLimitErrorRetries": settings.rate_limit_retries}
+    updated["allowed_fails"] = settings.allowed_fails
+    updated["cooldown_time"] = settings.cooldown_time
+    checks = updated.get("optional_pre_call_checks")
+    existing = [str(check) for check in checks] if isinstance(checks, list) else []
+    if settings.enforce_model_rate_limits:
+        if ENFORCE_MODEL_RATE_LIMITS not in existing:
+            updated["optional_pre_call_checks"] = [*existing, ENFORCE_MODEL_RATE_LIMITS]
+    elif ENFORCE_MODEL_RATE_LIMITS in existing:
+        remaining = [check for check in existing if check != ENFORCE_MODEL_RATE_LIMITS]
+        if remaining:
+            updated["optional_pre_call_checks"] = remaining
+        else:
+            updated.pop("optional_pre_call_checks", None)
+    updated["fallbacks"] = [{group: list(targets)} for group, targets in settings.fallbacks]
+    data["router_settings"] = updated
+    dump_yaml(config_path, data)
 
 
 def autostart_enabled() -> bool:
@@ -385,6 +493,280 @@ def provider_display_name(provider: str, lang: str) -> str:
     return provider
 
 
+@dataclass(frozen=True, slots=True)
+class RouterSettings:
+    routing_strategy: str = "simple-shuffle"
+    num_retries: int = 1
+    rate_limit_retries: int = 1
+    allowed_fails: int = 2
+    cooldown_time: int = 60
+    enforce_model_rate_limits: bool = False
+    fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class MetricsSample:
+    state: Mapping[str, int]
+    cooled_429: Mapping[str, int]
+    success: Mapping[str, int]
+    failure: Mapping[str, int]
+    group_remaining: Mapping[str, tuple[int | None, int | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaRow:
+    key_label: str
+    model_group: str
+    state: str
+    rpm_cap: int | None
+    rpm_left: int | None
+    group_left: int | None
+    cooled_429: int
+    ok_fail: tuple[int, int]
+    rpd_cap: int | None
+    rpd_left: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelEndpoint:
+    model_id: str
+    model_group: str
+    model: str
+    key_label: str
+    rpm: int | None
+    tpm: int | None
+    rpd: int | None
+
+
+def _unescape_label(value: str) -> str:
+    return value.replace(r"\\", "\\").replace(r'\"', '"')
+
+
+def _label_value(labels: str, name: str) -> str:
+    for match in LABEL_PAIR.finditer(labels):
+        if match.group("key") == name:
+            return _unescape_label(match.group("value"))
+    return ""
+
+
+def parse_metrics(text: str) -> MetricsSample:
+    state: dict[str, int] = {}
+    cooled: dict[str, int] = {}
+    success: dict[str, int] = {}
+    failure: dict[str, int] = {}
+    group_remaining: dict[str, list[int | None]] = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = METRIC_LINE.match(line)
+        if match is None:
+            continue
+        name: Final = match.group("name").removesuffix("_total")
+        if name not in DEPLOYMENT_METRICS:
+            continue
+        labels: Final = match.group("labels") or ""
+        model_id: Final = _label_value(labels, "model_id")
+        try:
+            value: Final = float(match.group("value"))
+        except ValueError:
+            continue
+        if name in ("litellm_remaining_requests_metric", "litellm_remaining_tokens_metric"):
+            group: Final = _label_value(labels, "model_group")
+            if group:
+                slot = group_remaining.setdefault(group, [None, None])
+                slot[0 if name == "litellm_remaining_requests_metric" else 1] = int(value)
+            continue
+        if not model_id:
+            continue
+        if name == "litellm_deployment_state":
+            state[model_id] = int(value)
+        elif name == "litellm_deployment_cooled_down":
+            if _label_value(labels, "exception_status") == "429":
+                cooled[model_id] = int(value)
+        elif name == "litellm_deployment_success_responses":
+            success[model_id] = int(value)
+        elif name == "litellm_deployment_failure_responses":
+            failure[model_id] = int(value)
+    return MetricsSample(
+        state=MappingProxyType(state),
+        cooled_429=MappingProxyType(cooled),
+        success=MappingProxyType(success),
+        failure=MappingProxyType(failure),
+        group_remaining=MappingProxyType({group: (slot[0], slot[1]) for group, slot in group_remaining.items()}),
+    )
+
+
+def key_label(api_key: str) -> str:
+    if api_key.startswith("os.environ/"):
+        return api_key.removeprefix("os.environ/")
+    if len(api_key) > 12:
+        return f"{api_key[:6]}..."
+    return api_key
+
+
+def fetch_model_info(port: int, master_key: str) -> tuple[ModelEndpoint, ...]:
+    headers: dict[str, str] = {"Authorization": f"Bearer {master_key}"} if master_key else {}
+    req = request.Request(f"http://127.0.0.1:{port}/model/info", headers=headers)
+    with request.urlopen(req, timeout=10) as response:
+        data = json.loads(response.read())
+    endpoints: list[ModelEndpoint] = []
+    for entry in data.get("data") or []:
+        if not isinstance(entry, dict):
+            continue
+        info = entry.get("model_info") or {}
+        params = entry.get("litellm_params") or {}
+        model_id = str(info.get("id", "")) if isinstance(info, dict) else ""
+        if not model_id:
+            continue
+        params = params if isinstance(params, dict) else {}
+        endpoints.append(
+            ModelEndpoint(
+                model_id,
+                str(entry.get("model_name", "")),
+                str(params.get("model", "")),
+                key_label(str(params.get("api_key", ""))),
+                _cap_int(params.get("rpm")),
+                _cap_int(params.get("tpm")),
+                _cap_int(params.get("rpd")),
+            )
+        )
+    return tuple(endpoints)
+
+
+def _scrape_metrics(port: int) -> str | None:
+    try:
+        with request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10) as response:
+            return response.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+class RpmWindow:
+    def __init__(self) -> None:
+        self._samples: dict[str, deque[tuple[float, int]]] = {}
+
+    def record(self, model_id: str, count: int, now: float) -> int:
+        samples: Final = self._samples.setdefault(model_id, deque())
+        if samples and count < samples[0][1]:
+            samples.clear()
+        samples.append((now, count))
+        cutoff: Final = now - RPM_WINDOW_SECONDS
+        while samples and samples[0][0] < cutoff:
+            samples.popleft()
+        return samples[-1][1] - samples[0][1] if len(samples) > 1 else 0
+
+
+class DailyWindow:
+    def __init__(self) -> None:
+        self._day: str = ""
+        self._baseline: dict[str, int] = {}
+
+    def record(self, model_id: str, count: int, day: str) -> int:
+        if day != self._day:
+            self._day = day
+            self._baseline.clear()
+        baseline: Final = self._baseline.setdefault(model_id, count)
+        return max(0, count - baseline)
+
+
+def build_quota_rows(
+    endpoints: Sequence[ModelEndpoint],
+    sample: MetricsSample,
+    rpm_window: RpmWindow,
+    daily_window: DailyWindow,
+    now: float,
+    day: str,
+) -> tuple[QuotaRow, ...]:
+    rows: list[QuotaRow] = []
+    for endpoint in endpoints:
+        has_id: Final = bool(endpoint.model_id)
+        ok: Final = sample.success.get(endpoint.model_id) if has_id else None
+        bad: Final = sample.failure.get(endpoint.model_id) if has_id else None
+        state_code: Final = sample.state.get(endpoint.model_id) if has_id else None
+        rpm_delta: Final = rpm_window.record(endpoint.model_id, ok, now) if ok is not None else 0
+        rpd_delta: Final = daily_window.record(endpoint.model_id, ok, day) if ok is not None else 0
+        rows.append(
+            QuotaRow(
+                key_label=endpoint.key_label,
+                model_group=endpoint.model_group,
+                state=STATE_LABELS.get(state_code, "state_unknown") if state_code is not None else "state_unknown",
+                rpm_cap=endpoint.rpm,
+                rpm_left=None if endpoint.rpm is None else max(0, endpoint.rpm - rpm_delta),
+                group_left=sample.group_remaining.get(endpoint.model_group, (None, None))[0],
+                cooled_429=sample.cooled_429.get(endpoint.model_id, 0) if has_id else 0,
+                ok_fail=(ok or 0, bad or 0),
+                rpd_cap=endpoint.rpd,
+                rpd_left=None if endpoint.rpd is None else max(0, endpoint.rpd - rpd_delta),
+            )
+        )
+    return tuple(rows)
+
+
+class QuotaPoller:
+    def __init__(
+        self,
+        port: int,
+        master_key: str,
+        deployments: tuple[Deployment, ...],
+        stop_event: threading.Event,
+        on_snapshot: Callable[[tuple[QuotaRow, ...]], None],
+    ) -> None:
+        self.port: Final = port
+        self.master_key: Final = master_key
+        self.deployments: Final = deployments
+        self.stop_event: Final = stop_event
+        self.on_snapshot: Final = on_snapshot
+        self._rpm_window = RpmWindow()
+        self._daily_window = DailyWindow()
+        self._model_info: tuple[ModelEndpoint, ...] = ()
+        self._model_info_at: float = 0.0
+
+    def _refresh_model_info(self) -> None:
+        if time.monotonic() - self._model_info_at < MODEL_INFO_REFRESH_SECONDS:
+            return
+        self._model_info_at = time.monotonic()
+        try:
+            fetched = fetch_model_info(self.port, self.master_key)
+        except Exception:
+            return
+        if fetched:
+            self._model_info = fetched
+
+    def _endpoints(self) -> tuple[ModelEndpoint, ...]:
+        group_ids: Final = {endpoint.model_group: endpoint.model_id for endpoint in self._model_info}
+        return tuple(
+            ModelEndpoint(
+                group_ids.get(row.model_name, ""),
+                row.model_name,
+                row.model,
+                key_label(row.api_key),
+                row.rpm,
+                row.tpm,
+                row.rpd,
+            )
+            for row in self.deployments
+        )
+
+    def poll(self) -> tuple[QuotaRow, ...]:
+        self._refresh_model_info()
+        text = _scrape_metrics(self.port)
+        if text is None:
+            return ()
+        sample = parse_metrics(text)
+        now = time.monotonic()
+        day: Final = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return build_quota_rows(self._endpoints(), sample, self._rpm_window, self._daily_window, now, day)
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(QUOTA_POLL_INTERVAL_SECONDS):
+                break
+            try:
+                self.on_snapshot(self.poll())
+            except Exception:
+                pass
+
+
 class ProxyProcess:
     def __init__(self) -> None:
         self.handle: subprocess.Popen[bytes] | None = None
@@ -462,6 +844,17 @@ class Launcher:
         self.language = tk.StringVar(value=settings.language)
         self.autostart = tk.BooleanVar(value=autostart_enabled())
         self.status = tk.StringVar(value=t("status_stopped", self.lang))
+        self.quota_stop = threading.Event()
+        self._quota: QuotaPoller | None = None
+        self.quota_updated = tk.StringVar(value=t("quota_stopped", self.lang))
+        self.router_strategy = tk.StringVar(value="simple-shuffle")
+        self.router_num_retries = tk.StringVar()
+        self.router_rate_limit_retries = tk.StringVar()
+        self.router_allowed_fails = tk.StringVar()
+        self.router_cooldown_time = tk.StringVar()
+        self.router_pre_call = tk.BooleanVar(value=False)
+        self.fb_from = tk.StringVar()
+        self.fb_to = tk.StringVar()
         self._build_form()
         self._refresh_rows()
 
@@ -492,8 +885,26 @@ class Launcher:
         picker.grid(row=2, column=0, sticky="w")
         ttk.Button(picker, text=t("open_config", lang), command=self._open_config).pack(side="left", padx=6)
 
+        self.notebook = ttk.Notebook(frame)
+        self.notebook.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        self._build_models_tab()
+        self._build_quota_tab()
+        self._build_router_tab()
+
+        ttk.Label(frame, textvariable=self.status).grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(buttons, text=t("save_and_start", lang), command=self.start).pack(side="left")
+        ttk.Button(buttons, text=t("stop", lang), command=self.stop).pack(side="left", padx=6)
+        ttk.Button(buttons, text=t("open_log", lang), command=self._open_log).pack(side="left")
+
+    def _build_models_tab(self) -> None:
+        lang = self.lang
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text=t("tab_models", lang))
         self.tree = ttk.Treeview(
-            frame, columns=("model_name", "model", "api_key", "api_base"), show="headings", height=7
+            tab, columns=("model_name", "model", "api_key", "api_base"), show="headings", height=7
         )
         for column, title_key, width in (
             ("model_name", "col_model_name", 160),
@@ -503,21 +914,211 @@ class Launcher:
         ):
             self.tree.heading(column, text=t(title_key, lang))
             self.tree.column(column, width=width)
-        self.tree.grid(row=3, column=0, sticky="nsew", pady=(8, 0))
+        self.tree.grid(row=0, column=0, sticky="nsew")
 
-        rows = ttk.Frame(frame)
-        rows.grid(row=4, column=0, sticky="w", pady=(4, 0))
+        rows = ttk.Frame(tab)
+        rows.grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Button(rows, text=t("add_model", lang), command=self._add_row).pack(side="left")
         ttk.Button(rows, text=t("delete_selected", lang), command=self._delete_row).pack(side="left", padx=6)
         ttk.Button(rows, text=t("save", lang), command=self._save_rows).pack(side="left")
+        tab.grid_columnconfigure(0, weight=1)
 
-        ttk.Label(frame, textvariable=self.status).grid(row=5, column=0, sticky="w", pady=(8, 0))
+    def _build_quota_tab(self) -> None:
+        lang = self.lang
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text=t("tab_quota", lang))
+        self.quota_tree = ttk.Treeview(
+            tab,
+            columns=("key", "model", "state", "rpm_cap", "rpm_left", "grp_left", "cooled", "ok_fail", "rpd_left"),
+            show="headings",
+            height=12,
+        )
+        for column, title_key, width in (
+            ("key", "col_key", 170),
+            ("model", "col_model", 180),
+            ("state", "col_state", 90),
+            ("rpm_cap", "col_rpm_cap", 80),
+            ("rpm_left", "col_rpm_left", 110),
+            ("grp_left", "col_grp_left", 100),
+            ("cooled", "col_cooled", 110),
+            ("ok_fail", "col_ok_fail", 90),
+            ("rpd_left", "col_rpd_left", 110),
+        ):
+            self.quota_tree.heading(column, text=t(title_key, lang))
+            self.quota_tree.column(column, width=width)
+        self.quota_tree.grid(row=0, column=0, sticky="nsew")
 
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=6, column=0, sticky="w", pady=(8, 0))
-        ttk.Button(buttons, text=t("save_and_start", lang), command=self.start).pack(side="left")
-        ttk.Button(buttons, text=t("stop", lang), command=self.stop).pack(side="left", padx=6)
-        ttk.Button(buttons, text=t("open_log", lang), command=self._open_log).pack(side="left")
+        bar = ttk.Frame(tab)
+        bar.grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Button(bar, text=t("quota_refresh", lang), command=self._quota_refresh).pack(side="left")
+        ttk.Label(bar, textvariable=self.quota_updated).pack(side="left", padx=8)
+        tab.grid_columnconfigure(0, weight=1)
+
+    def _build_router_tab(self) -> None:
+        lang = self.lang
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text=t("tab_router", lang))
+        settings = read_router_settings(self.config_path)
+        self.router_strategy.set(settings.routing_strategy)
+        self.router_num_retries.set(str(settings.num_retries))
+        self.router_rate_limit_retries.set(str(settings.rate_limit_retries))
+        self.router_allowed_fails.set(str(settings.allowed_fails))
+        self.router_cooldown_time.set(str(settings.cooldown_time))
+        self.router_pre_call.set(settings.enforce_model_rate_limits)
+
+        grid = ttk.Frame(tab)
+        grid.grid(row=0, column=0, sticky="w")
+        ttk.Label(grid, text=t("router_strategy", lang)).grid(row=0, column=0, sticky="w")
+        strategy_box = ttk.Combobox(
+            grid, textvariable=self.router_strategy, values=ROUTER_STRATEGIES, width=22, state="readonly"
+        )
+        strategy_box.grid(row=0, column=1, sticky="w", padx=8)
+        for row, (title_key, var) in enumerate(
+            (
+                ("router_num_retries", self.router_num_retries),
+                ("router_rate_limit_retries", self.router_rate_limit_retries),
+                ("router_allowed_fails", self.router_allowed_fails),
+                ("router_cooldown_time", self.router_cooldown_time),
+            ),
+            start=1,
+        ):
+            ttk.Label(grid, text=t(title_key, lang)).grid(row=row, column=0, sticky="w")
+            ttk.Entry(grid, textvariable=var, width=10).grid(row=row, column=1, sticky="w", padx=8)
+        ttk.Checkbutton(grid, text=t("router_pre_call_checks", lang), variable=self.router_pre_call).grid(
+            row=5, column=0, columnspan=2, sticky="w"
+        )
+        ttk.Label(grid, text=t("cap_hint", lang)).grid(row=6, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(tab, text=t("router_fallbacks", lang)).grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.fallback_tree = ttk.Treeview(tab, columns=("fb_from", "fb_to"), show="headings", height=4)
+        self.fallback_tree.heading("fb_from", text=t("router_fb_from", lang))
+        self.fallback_tree.heading("fb_to", text=t("router_fb_to", lang))
+        self.fallback_tree.column("fb_from", width=220)
+        self.fallback_tree.column("fb_to", width=280)
+        self.fallback_tree.grid(row=2, column=0, sticky="w", pady=(2, 0))
+        for group, targets in settings.fallbacks:
+            self.fallback_tree.insert("", "end", values=(group, ", ".join(targets)))
+
+        fb_row = ttk.Frame(tab)
+        fb_row.grid(row=3, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(fb_row, textvariable=self.fb_from, width=24).pack(side="left")
+        ttk.Entry(fb_row, textvariable=self.fb_to, width=32).pack(side="left", padx=6)
+        ttk.Button(fb_row, text=t("router_add_row", lang), command=self._add_fallback).pack(side="left")
+        ttk.Button(fb_row, text=t("router_del_row", lang), command=self._delete_fallback).pack(side="left", padx=6)
+        save_button = ttk.Button(tab, text=t("router_save", lang), command=self._save_router)
+        save_button.grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+    def _add_fallback(self) -> None:
+        group = self.fb_from.get().strip()
+        targets = tuple(target.strip() for target in self.fb_to.get().split(",") if target.strip())
+        if not group or not targets:
+            return
+        self.fallback_tree.insert("", "end", values=(group, ", ".join(targets)))
+        self.fb_from.set("")
+        self.fb_to.set("")
+
+    def _delete_fallback(self) -> None:
+        selected = self.fallback_tree.selection()
+        if not selected:
+            messagebox.showinfo(t("delete_title", self.lang), t("error_delete_select", self.lang))
+            return
+        for item in selected:
+            self.fallback_tree.delete(item)
+
+    def _save_router(self) -> None:
+        lang = self.lang
+        numbers: list[int] = []
+        for var in (
+            self.router_num_retries,
+            self.router_rate_limit_retries,
+            self.router_allowed_fails,
+            self.router_cooldown_time,
+        ):
+            try:
+                numbers.append(int(var.get().strip()))
+            except ValueError:
+                messagebox.showerror(t("key_input_title", lang), t("error_router_number", lang))
+                return
+        fallbacks = tuple(
+            (
+                str(item["values"][0]),
+                tuple(target.strip() for target in str(item["values"][1]).split(",") if target.strip()),
+            )
+            for item in self.fallback_tree.get_children()
+        )
+        write_router_settings(
+            self.config_path,
+            RouterSettings(
+                routing_strategy=self.router_strategy.get(),
+                num_retries=numbers[0],
+                rate_limit_retries=numbers[1],
+                allowed_fails=numbers[2],
+                cooldown_time=numbers[3],
+                enforce_model_rate_limits=self.router_pre_call.get(),
+                fallbacks=fallbacks,
+            ),
+        )
+        self.status.set(t("status_router_saved", lang))
+
+    def _start_quota_poller(self, settings: Settings) -> None:
+        self.quota_stop.clear()
+        poller = QuotaPoller(
+            settings.port,
+            settings.master_key,
+            read_deployments(self.config_path),
+            self.quota_stop,
+            self._quota_snapshot,
+        )
+        self._quota = poller
+        threading.Thread(target=poller.run, daemon=True).start()
+
+    def _quota_snapshot(self, rows: tuple[QuotaRow, ...]) -> None:
+        self.root.after(0, lambda: self._render_quota(rows))
+
+    def _render_quota(self, rows: tuple[QuotaRow, ...]) -> None:
+        lang = self.lang
+        self.quota_tree.delete(*self.quota_tree.get_children())
+        for row in rows:
+            self.quota_tree.insert(
+                "",
+                "end",
+                values=(
+                    row.key_label,
+                    row.model_group,
+                    t(row.state, lang),
+                    row.rpm_cap if row.rpm_cap is not None else UNKNOWN,
+                    row.rpm_left if row.rpm_left is not None else UNKNOWN,
+                    row.group_left if row.group_left is not None else UNKNOWN,
+                    row.cooled_429,
+                    f"{row.ok_fail[0]} / {row.ok_fail[1]}",
+                    row.rpd_cap if row.rpd_cap is not None else UNKNOWN,
+                    row.rpd_left if row.rpd_left is not None else UNKNOWN,
+                ),
+            )
+        self.quota_updated.set(t("quota_updated", lang, time=datetime.now().strftime("%H:%M:%S")))
+
+    def _quota_refresh(self) -> None:
+        try:
+            port = int(self.port.get())
+        except ValueError:
+            return
+        poller = self._quota
+        if poller is None:
+            poller = QuotaPoller(
+                port,
+                self.master_key.get().strip(),
+                read_deployments(self.config_path),
+                self.quota_stop,
+                self._quota_snapshot,
+            )
+        threading.Thread(target=self._quota_once, args=(poller,), daemon=True).start()
+
+    @staticmethod
+    def _quota_once(poller: QuotaPoller) -> None:
+        try:
+            poller.on_snapshot(poller.poll())
+        except Exception:
+            poller.on_snapshot(())
 
     def _on_language_changed(self) -> None:
         lang = self.language.get()
@@ -526,6 +1127,18 @@ class Launcher:
         self.lang = lang
         self.root.title(t("app_title", lang))
         self._refresh_rows()
+        for column, title_key in (
+            ("key", "col_key"),
+            ("model", "col_model"),
+            ("state", "col_state"),
+            ("rpm_cap", "col_rpm_cap"),
+            ("rpm_left", "col_rpm_left"),
+            ("grp_left", "col_grp_left"),
+            ("cooled", "col_cooled"),
+            ("ok_fail", "col_ok_fail"),
+            ("rpd_left", "col_rpd_left"),
+        ):
+            self.quota_tree.heading(column, text=t(title_key, lang))
         self.status.set(t("status_stopped", lang))
 
     def _refresh_rows(self) -> None:
@@ -733,13 +1346,14 @@ class Launcher:
             messagebox.showerror(t("error_start_failed", lang), str(error))
             return
         self.status.set(t("status_starting", lang, host=settings.host, port=settings.port, log=LOG_NAME))
-        threading.Thread(target=self._watch_startup, args=(settings.port,), daemon=True).start()
+        threading.Thread(target=self._watch_startup, args=(settings,), daemon=True).start()
 
-    def _watch_startup(self, port: int) -> None:
+    def _watch_startup(self, settings: Settings) -> None:
         lang = self.lang
         for _ in range(90):
-            if health_ok(port):
-                self.status.set(t("status_running", lang, port=port))
+            if health_ok(settings.port):
+                self.status.set(t("status_running", lang, port=settings.port))
+                self.root.after(0, lambda: self._start_quota_poller(settings))
                 return
             if not self.process.running():
                 self.status.set(t("status_failed", lang, log=LOG_NAME))
@@ -749,6 +1363,8 @@ class Launcher:
 
     def stop(self) -> None:
         self.process.stop()
+        self.quota_stop.set()
+        self.quota_updated.set(t("quota_stopped", self.lang))
         self.status.set(t("status_stopped", self.lang))
 
     def hide(self) -> None:
@@ -786,6 +1402,7 @@ class Launcher:
         if settings is not None:
             settings.save(self.config_path)
         self.process.stop()
+        self.quota_stop.set()
         if self.tray is not None:
             self.tray.stop()
         self.root.after(0, self.root.destroy)
