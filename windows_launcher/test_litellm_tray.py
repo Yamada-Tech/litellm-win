@@ -139,6 +139,35 @@ class ConfigFileTest(unittest.TestCase):
 
         self.assertEqual(tray.read_deployments(path), (tray.Deployment("m1", "gemini/gemma-4", "key-1"),))
 
+    def test_has_unsaved_changes_detection(self) -> None:
+        path = tray.ensure_config(self.base)
+        tray.Settings(host="127.0.0.1", port=4000, master_key="").save(path)
+
+        class MockLauncher:
+            def __init__(self, config_path: Path):
+                self.config_path = config_path
+                self.host = type("Var", (), {"get": lambda self: "127.0.0.1"})()
+                self.port = type("Var", (), {"get": lambda self: "4000"})()
+                self.master_key = type("Var", (), {"get": lambda self: ""})()
+                self.language = "en"
+                self.tree = self
+
+            def get_children(self):
+                return ()
+
+            def item(self, item_id, option=None):
+                return ()
+
+            def _current_rows_from_tree(self):
+                return tray.Launcher._current_rows_from_tree(self)
+
+        launcher = MockLauncher(path)
+        self.assertFalse(tray.Launcher._has_unsaved_changes(launcher))
+
+        # Change host
+        launcher.host = type("Var", (), {"get": lambda self: "0.0.0.0"})()
+        self.assertTrue(tray.Launcher._has_unsaved_changes(launcher))
+
     def test_migrates_legacy_config_env_and_stored_settings(self) -> None:
         (self.base / "config.yaml").write_text(
             "model_list:\n"
@@ -437,6 +466,48 @@ class RouterSettingsTest(unittest.TestCase):
         self.assertEqual(tray.read_router_settings(self.path).enforce_model_rate_limits, False)
 
 
+class SaveRowsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._folder = tempfile.TemporaryDirectory()
+        self.path = Path(self._folder.name) / "litellm.config"
+
+    def tearDown(self) -> None:
+        self._folder.cleanup()
+
+    def test_save_rows_preserves_unmasked_keys_and_caps(self) -> None:
+        row = tray.Deployment("flash", "gemini/gemini-3.5-flash-lite", "sk-secret-key", "", 10, 100, 50)
+        tray.write_deployments(self.path, (row,))
+        
+        class MockLauncher:
+            def __init__(self, config_path: Path):
+                self.config_path = config_path
+                self.lang = "en"
+                self.status = type("Var", (), {"set": lambda self, v: None})()
+                self.tree = self
+
+            def get_children(self):
+                return ("item1",)
+
+            def item(self, item_id, option=None):
+                return ("flash", "gemini/gemini-3.5-flash-lite", "sk-secret-key", "")
+
+            def _refresh_rows(self):
+                pass
+
+            def _current_rows_from_tree(self):
+                return tray.Launcher._current_rows_from_tree(self)
+
+        launcher = MockLauncher(self.path)
+        tray.Launcher._save_rows(launcher)
+
+        read_back = tray.read_deployments(self.path)
+        self.assertEqual(len(read_back), 1)
+        self.assertEqual(read_back[0].api_key, "sk-secret-key")
+        self.assertEqual(read_back[0].rpm, 10)
+        self.assertEqual(read_back[0].tpm, 100)
+        self.assertEqual(read_back[0].rpd, 50)
+
+
 class DeploymentCapsTest(unittest.TestCase):
     def setUp(self) -> None:
         self._folder = tempfile.TemporaryDirectory()
@@ -539,6 +610,56 @@ class QuotaPollerTest(unittest.TestCase):
         poller = tray.QuotaPoller(self.port, "", (), stop, lambda rows: (captured.append(rows), stop.set()))
         poller.run()
         self.assertEqual(len(captured), 1)
+
+
+class ProxyProcessStartTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._folder = tempfile.TemporaryDirectory()
+        self.base = Path(self._folder.name)
+        self.config_path = self.base / "litellm.config"
+        self.log_path = self.base / "litellm.log"
+        tray.dump_yaml(self.config_path, {"host": "127.0.0.1", "port": 4000})
+
+    def tearDown(self) -> None:
+        self._folder.cleanup()
+
+    def test_proxy_process_start_constructs_correct_command(self) -> None:
+        process = tray.ProxyProcess()
+        settings = tray.Settings(host="127.0.0.1", port=4000)
+        
+        original_self_command = tray.self_command
+        tray.self_command = lambda: ("python.exe",)
+        self.addCleanup(setattr, tray, "self_command", original_self_command)
+
+        class MockPopen:
+            called_command = []
+            def __init__(self, command, **kwargs):
+                MockPopen.called_command = command
+                self.args = command
+                self.pid = 1234
+            def poll(self):
+                return None
+            def communicate(self, input=None, timeout=None):
+                return b"", b""
+            def kill(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                pass
+
+        original_popen = subprocess.Popen
+        subprocess.Popen = MockPopen
+        self.addCleanup(setattr, subprocess, "Popen", original_popen)
+
+        process.start(self.config_path, settings, self.log_path)
+        self.assertEqual(
+            MockPopen.called_command[:3],
+            ["python.exe", "-m", "litellm.proxy.proxy_cli"],
+        )
+        self.assertIn(str(self.config_path.resolve()), MockPopen.called_command)
+        self.assertTrue(process.running())
+        process.stop()
 
 
 if __name__ == "__main__":

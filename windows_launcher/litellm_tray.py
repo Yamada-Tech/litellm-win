@@ -801,7 +801,7 @@ class ProxyProcess:
             *python,
             "-m", "litellm.proxy.proxy_cli",
             "--config",
-            str(config),
+            str(config.resolve()),
             "--host",
             settings.host,
             "--port",
@@ -811,7 +811,7 @@ class ProxyProcess:
         with log_path.open("ab") as log_file:
             self.handle = subprocess.Popen(
                 command,
-                cwd=str(config.parent if config.parent != app_dir() else app_dir()),
+                cwd=str(app_dir()),
                 env=env,
                 stdout=log_file,
                 stderr=log_file,
@@ -1473,9 +1473,71 @@ class Launcher:
         write_deployments(self.config_path, tuple(row for i, row in enumerate(all_rows) if i not in positions))
         self._refresh_rows()
 
+    def _current_rows_from_tree(self) -> tuple[Deployment, ...]:
+        rows: list[Deployment] = []
+        all_rows = read_deployments(self.config_path)
+        for index, item_id in enumerate(self.tree.get_children()):
+            values = self.tree.item(item_id, "values")
+            if not values or len(values) < 4:
+                continue
+            model_name = str(values[0]).strip()
+            model = str(values[1]).strip()
+            display_key = str(values[2]).strip()
+            api_base = str(values[3]).strip()
+
+            matching_row: Deployment | None = None
+            if index < len(all_rows) and all_rows[index].model_name == model_name and all_rows[index].model == model:
+                matching_row = all_rows[index]
+            else:
+                for candidate in all_rows:
+                    if candidate.model_name == model_name and candidate.model == model:
+                        matching_row = candidate
+                        break
+
+            if matching_row is not None:
+                if "..." in display_key or display_key == matching_row.api_key:
+                    original_key = matching_row.api_key
+                else:
+                    original_key = display_key
+                rpm = matching_row.rpm
+                tpm = matching_row.tpm
+                rpd = matching_row.rpd
+            else:
+                original_key = display_key
+                rpm = None
+                tpm = None
+                rpd = None
+
+            rows.append(Deployment(model_name, model, original_key, api_base, rpm, tpm, rpd))
+        return tuple(rows)
+
+    def _has_unsaved_changes(self) -> bool:
+        saved_settings = Settings.load(self.config_path)
+        current_host = self.host.get().strip() or "127.0.0.1"
+        try:
+            current_port = int(self.port.get())
+        except ValueError:
+            current_port = saved_settings.port
+        current_key = self.master_key.get().strip()
+        if (
+            saved_settings.host != current_host
+            or saved_settings.port != current_port
+            or saved_settings.master_key != current_key
+            or saved_settings.language != (self.language.get() if hasattr(self.language, "get") else self.language)
+        ):
+            return True
+        saved_deployments = read_deployments(self.config_path)
+        current_deployments = self._current_rows_from_tree()
+        if saved_deployments != current_deployments:
+            return True
+        return False
+
     def _save_rows(self) -> None:
+        lang = self.lang
+        rows = self._current_rows_from_tree()
+        write_deployments(self.config_path, rows)
+        self.status.set(t("status_saved", lang))
         self._refresh_rows()
-        self.status.set(t("status_saved", self.lang))
 
     def _open_config(self) -> None:
         if self.config_path and self.config_path.is_file():
@@ -1504,9 +1566,22 @@ class Launcher:
 
     def start(self) -> None:
         lang = self.lang
+        if self._has_unsaved_changes():
+            if messagebox.askyesno(t("unsaved_title", lang), t("unsaved_message", lang)):
+                self._save_rows()
+                settings = self._validated_settings()
+                if settings is not None:
+                    settings.save(self.config_path)
+            else:
+                return
+
         if self.process.running():
-            self.status.set(t("status_already_running", lang))
-            return
+            if messagebox.askyesno(t("app_title", lang), t("restart_prompt", lang)):
+                self.stop()
+            else:
+                self.status.set(t("status_already_running", lang))
+                return
+
         settings = self._validated_settings()
         if settings is None:
             return
