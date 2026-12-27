@@ -18,10 +18,11 @@ import time
 import tkinter as tk
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 from types import MappingProxyType
 from typing import Final
 from urllib import request
@@ -36,16 +37,31 @@ LEGACY_SETTINGS_NAME: Final = "litellm-windows.yaml"
 LOG_NAME: Final = "litellm.log"
 MASTER_KEY_ENV_VAR: Final = "LITELLM_MASTER_KEY"
 WEAK_MASTER_KEY_ENV_VAR: Final = "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY"
-DEFAULT_SETTINGS: Final = MappingProxyType({"host": "127.0.0.1", "port": 4000, "master_key": "", "language": DEFAULT_LANGUAGE})
+DEFAULT_SETTINGS: Final = MappingProxyType({"host": "127.0.0.1", "port": 4000, "master_key": "", "language": DEFAULT_LANGUAGE, "minimize_on_close": False})
+WINDOW_WIDTH: Final = 800
+WINDOW_HEIGHT: Final = 620
+PROMETHEUS_CALLBACK: Final = "prometheus"
 STARTUP_KEY: Final = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_VALUE: Final = "LiteLLMProxyTray"
 
 LOCAL_PROVIDER: Final = "local"
 PROVIDERS: Final = ("gemini", "openai", "anthropic", LOCAL_PROVIDER, "other")
 NO_KEY_PLACEHOLDER: Final = "not-needed"
+KEY_ADD_LABEL: Final = "+"
+KEY_REMOVE_LABEL: Final = "\u2212"
+
+PROBE_TIMEOUT_SECONDS: Final = 60.0
+PROBE_DELAY_SECONDS: Final = 1.0
+PROBE_MESSAGE: Final = "ping"
+
+FAILED_TAG: Final = "failed"
+FAILED_FOREGROUND: Final = "#ff0000"
+FREE_PLAN_TAG: Final = "free_plan"
 
 QUOTA_POLL_INTERVAL_SECONDS: Final = 15
 MODEL_INFO_REFRESH_SECONDS: Final = 300
+STATUS_BLINK_INTERVAL_MS: Final = 600
+STATUS_BLINK_COLOR: Final = "#9ACD32"
 RPM_WINDOW_SECONDS: Final = 60.0
 ROUTER_STRATEGIES: Final = ("simple-shuffle", "least-busy", "usage-based-routing", "latency-based-routing")
 ENFORCE_MODEL_RATE_LIMITS: Final = "enforce_model_rate_limits"
@@ -92,12 +108,20 @@ def _creation_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
-def _run_quiet(command: Sequence[str]) -> None:
-    subprocess.run(command, check=True, creationflags=_creation_flags(), capture_output=True)
+def _run_quiet(command: Sequence[str], timeout: int = 300) -> None:
+    try:
+        subprocess.run(command, check=True, timeout=timeout, creationflags=_creation_flags(), capture_output=True)
+    except subprocess.TimeoutExpired as error:
+        raise VenvError(t("venv_build_timeout", "en")) from error
+
+
+def _bootstrap_python() -> str:
+    base = getattr(sys, "_base_executable", "") or sys.executable
+    return base if Path(base).is_file() else sys.executable
 
 
 def create_venv() -> None:
-    _run_quiet([sys.executable, "-m", "venv", str(venv_dir())])
+    _run_quiet([_bootstrap_python(), "-m", "venv", str(venv_dir())])
 
 
 def _pip_available(python: Path) -> bool:
@@ -106,12 +130,13 @@ def _pip_available(python: Path) -> bool:
             subprocess.run(
                 [str(python), "-m", "pip", "--version"],
                 check=False,
+                timeout=60,
                 creationflags=_creation_flags(),
                 capture_output=True,
             ).returncode
             == 0
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -131,7 +156,7 @@ def ensure_pip(python: Path) -> None:
 def install_runtime(python: Path) -> None:
     try:
         _run_quiet([str(python), "-m", "pip", "install", "--upgrade", "pip"])
-        _run_quiet([str(python), "-m", "pip", "install", "litellm[proxy]"])
+        _run_quiet([str(python), "-m", "pip", "install", "litellm[proxy]"], timeout=1800)
         _run_quiet([str(python), "-m", "pip", "install", "prometheus_client"])
     except subprocess.CalledProcessError as error:
         raise VenvError(t("venv_build_failed", "en", code=error.returncode)) from error
@@ -142,7 +167,7 @@ def install_runtime(python: Path) -> None:
 def ensure_venv() -> Path:
     python = venv_python()
     marker = venv_dir() / ".litellm-ready"
-    if marker.is_file() and python.is_file() and _pip_available(python):
+    if marker.is_file() and python.is_file():
         return python
     try:
         if not python.is_file():
@@ -177,11 +202,32 @@ def ensure_config(base: Path) -> Path:
     path = base / CONFIG_NAME
     if not path.is_file():
         dump_yaml(path, initial_config(base))
+        return path
+    ensure_prometheus_callback(path)
     return path
 
 
 def initial_config(base: Path) -> dict[str, object]:
-    return {**DEFAULT_SETTINGS, **legacy_config(base)}
+    merged: Final = {**DEFAULT_SETTINGS, **legacy_config(base)}
+    return with_prometheus_callback(merged) or merged
+
+
+def with_prometheus_callback(data: dict[str, object]) -> dict[str, object]:
+    raw = data.get("litellm_settings")
+    if not isinstance(raw, dict):
+        raw = {}
+    callbacks = raw.get("callbacks")
+    names: Final = [str(callback) for callback in callbacks] if isinstance(callbacks, list) else []
+    if PROMETHEUS_CALLBACK in names:
+        return data
+    return {**data, "litellm_settings": {**raw, "callbacks": [*names, PROMETHEUS_CALLBACK]}}
+
+
+def ensure_prometheus_callback(path: Path) -> None:
+    data = load_yaml(path)
+    updated = with_prometheus_callback(data)
+    if updated is not data:
+        dump_yaml(path, updated)
 
 
 def legacy_config(base: Path) -> dict[str, object]:
@@ -244,6 +290,7 @@ class Settings:
     port: int = 4000
     master_key: str = ""
     language: str = DEFAULT_LANGUAGE
+    minimize_on_close: bool = False
 
     @staticmethod
     def load(config_path: Path) -> "Settings":
@@ -256,11 +303,20 @@ class Settings:
             port=int(raw.get("port", 4000)),
             master_key=str(raw.get("master_key", "")),
             language=lang,
+            minimize_on_close=bool(raw.get("minimize_on_close", False)),
         )
 
     def save(self, config_path: Path) -> None:
         data = load_yaml(config_path)
-        data.update({"host": self.host, "port": self.port, "master_key": self.master_key, "language": self.language})
+        data.update(
+            {
+                "host": self.host,
+                "port": self.port,
+                "master_key": self.master_key,
+                "language": self.language,
+                "minimize_on_close": self.minimize_on_close,
+            }
+        )
         dump_yaml(config_path, data)
 
 
@@ -403,9 +459,9 @@ def set_autostart(enable: bool) -> None:
         return
     import winreg
 
-    command = " ".join(f'"{part}"' for part in self_command()) + " --headless"
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if enable:
+            command = " ".join(f'"{part}"' for part in self_command()) + " --headless"
             winreg.SetValueEx(key, STARTUP_VALUE, 0, winreg.REG_SZ, command)
         else:
             try:
@@ -429,6 +485,9 @@ def health_ok(port: int) -> bool:
 
 GEMINI_MODELS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/models"
 OPENAI_MODELS_URL: Final = "https://api.openai.com/v1/models"
+OPENAI_API_URL: Final = "https://api.openai.com/v1"
+ANTHROPIC_MESSAGES_URL: Final = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_VERSION: Final = "2023-06-01"
 
 
 def normalize_openai_compatible_base(value: str, lang: str = DEFAULT_LANGUAGE) -> str:
@@ -497,6 +556,160 @@ def prefix_model(provider: str, model: str) -> str:
     if provider in ("gemini", "openai", "anthropic") and not model.startswith(f"{provider}/"):
         return f"{provider}/{model}"
     return model
+
+
+def auto_select_group_names(models: Sequence[str], group: str, lang: str, auto_select: bool) -> tuple[str, ...]:
+    suffix = t("first_used_model_suffix", lang) if auto_select and len(models) > 1 else ""
+    return tuple(
+        f"{group}-{model.split('/', 1)[1] if '/' in model else model}{suffix if i == 0 else ''}"
+        for i, model in enumerate(models)
+    )
+
+
+def _row_for(provider: str, local: bool, base_url: str, lang: str, row_name: str, model: str, api_key: str) -> Deployment:
+    bare = model.split("/", 1)[1] if "/" in model else model
+    row_model = prefix_model(provider, bare)
+    if local:
+        return local_deployment(row_name, row_model, api_key, base_url, lang)
+    return Deployment(row_name, row_model, api_key)
+
+
+def deployment_rows_for(
+    provider: str,
+    model_name: str,
+    provider_model: str,
+    api_keys: Sequence[str],
+    base_url: str,
+    checked: Sequence[str],
+    group: str,
+    lang: str = DEFAULT_LANGUAGE,
+    auto_select: bool = True,
+) -> tuple[Deployment, ...]:
+    local = provider == LOCAL_PROVIDER
+    keys = tuple(raw.strip() for raw in api_keys if raw.strip()) or ("",)
+    if not checked:
+        return tuple(_row_for(provider, local, base_url, lang, model_name, provider_model, key) for key in keys)
+    names = auto_select_group_names(checked, group, lang, auto_select)
+    return tuple(
+        _row_for(provider, local, base_url, lang, row_name, model, key)
+        for key in keys
+        for row_name, model in zip(names, checked)
+    )
+
+
+def probe_model(provider: str, model: str, api_key: str, base_url: str = "", *, urlopen: Callable[..., object] = request.urlopen) -> None:
+    bare: Final = model.removeprefix(f"{provider}/")
+    key: Final = api_key or NO_KEY_PLACEHOLDER
+    if provider == "gemini":
+        url: Final = f"{GEMINI_MODELS_URL}/{bare}:generateContent"
+        headers: Final = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        body: Final = {"contents": [{"parts": [{"text": PROBE_MESSAGE}]}]}
+    elif provider == "anthropic":
+        url = ANTHROPIC_MESSAGES_URL
+        headers = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
+        body = {"model": bare, "max_tokens": 1, "messages": [{"role": "user", "content": PROBE_MESSAGE}]}
+    else:
+        base = normalize_openai_compatible_base(base_url) if base_url and provider != "openai" else OPENAI_API_URL
+        url = f"{base}/chat/completions"
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        body = {"model": bare, "max_tokens": 1, "messages": [{"role": "user", "content": PROBE_MESSAGE}]}
+    req = request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    with urlopen(req, timeout=PROBE_TIMEOUT_SECONDS):
+        pass
+
+
+def _cost_map_candidate_roots() -> tuple[Path, ...]:
+    roots = [app_dir(), Path(sys.executable).resolve().parent.parent]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    roots.append(Path(__file__).resolve().parent.parent)
+    return tuple(dict.fromkeys(roots))
+
+
+COST_MAP_CANDIDATES: Final = tuple(
+    root / relative
+    for root in _cost_map_candidate_roots()
+    for relative in (
+        "model_prices_and_context_window.json",
+        "litellm/model_prices_and_context_window_backup.json",
+    )
+)
+
+MODE_MODALITIES: Final = MappingProxyType(
+    {
+        "chat": "text_to_text",
+        "completion": "text_to_text",
+        "responses": "text_to_text",
+        "realtime": "text_to_text",
+        "search": "text_to_text",
+        "decisions": "text_to_text",
+        "image_generation": "image",
+        "image_edit": "image",
+        "video_generation": "video",
+        "embedding": "embedding",
+        "audio_transcription": "audio",
+        "audio_speech": "audio",
+        "rerank": "rerank",
+    }
+)
+
+CHECKED_MARK: Final = "☑"
+UNCHECKED_MARK: Final = "☐"
+
+
+def _parse_cost_map(raw: object) -> MappingProxyType[str, Mapping[str, object]]:
+    if not isinstance(raw, dict):
+        return MappingProxyType({})
+    return MappingProxyType({str(key): value for key, value in raw.items() if isinstance(value, dict)})
+
+
+@lru_cache(maxsize=1)
+def cost_map() -> MappingProxyType[str, Mapping[str, object]]:
+    for path in COST_MAP_CANDIDATES:
+        if not path.is_file():
+            continue
+        try:
+            raw: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        parsed = _parse_cost_map(raw)
+        if parsed:
+            return parsed
+    return MappingProxyType({})
+
+
+_COST_KEY_PREFIXES: Final = ("gemini", "openai", "anthropic")
+
+
+def _cost_map_entry(model: str) -> Mapping[str, object] | None:
+    bare = model.split("/", 1)[-1]
+    candidates = (model, bare, *(f"{prefix}/{bare}" for prefix in _COST_KEY_PREFIXES))
+    table = cost_map()
+    for candidate in candidates:
+        entry = table.get(candidate)
+        if isinstance(entry, Mapping):
+            return entry
+    return None
+
+
+def _bare_model(value: str) -> str:
+    return value.split("/", 1)[1] if "/" in value else value
+
+
+def modality_label(model: str, lang: str = DEFAULT_LANGUAGE) -> str:
+    entry: Final = _cost_map_entry(model)
+    mode: Final = str(entry.get("mode", "")) if entry is not None else ""
+    modality: Final = MODE_MODALITIES.get(mode)
+    return t(f"modality_{modality}", lang) if modality is not None else ""
+
+
+def check_row_text(model: str, lang: str, checked: bool) -> str:
+    short: Final = _bare_model(model)
+    mark: Final = CHECKED_MARK if checked else UNCHECKED_MARK
+    label: Final = modality_label(model, lang)
+    modality: Final = f" [{label}]" if label else ""
+    return f"  {mark}{modality} {short}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,9 +852,19 @@ def fetch_model_info(port: int, master_key: str) -> tuple[ModelEndpoint, ...]:
     return tuple(endpoints)
 
 
-def _scrape_metrics(port: int) -> str | None:
+def zero_limit_models(endpoints: Sequence[ModelEndpoint]) -> frozenset[str]:
+    return frozenset(
+        _bare_model(endpoint.model)
+        for endpoint in endpoints
+        if endpoint.rpm == 0 or endpoint.tpm == 0
+    )
+
+
+def _scrape_metrics(port: int, master_key: str) -> str | None:
+    headers: dict[str, str] = {"Authorization": f"Bearer {master_key}"} if master_key else {}
+    req = request.Request(f"http://127.0.0.1:{port}/metrics", headers=headers)
     try:
-        with request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10) as response:
+        with request.urlopen(req, timeout=10) as response:
             return response.read().decode("utf-8", errors="replace")
     except Exception:
         return None
@@ -755,7 +978,7 @@ class QuotaPoller:
 
     def poll(self) -> tuple[QuotaRow, ...]:
         self._refresh_model_info()
-        text = _scrape_metrics(self.port)
+        text = _scrape_metrics(self.port, self.master_key)
         if text is None:
             return ()
         sample = parse_metrics(text)
@@ -811,7 +1034,7 @@ class ProxyProcess:
         with log_path.open("ab") as log_file:
             self.handle = subprocess.Popen(
                 command,
-                cwd=str(app_dir()),
+                cwd=str(venv_dir()),
                 env=env,
                 stdout=log_file,
                 stderr=log_file,
@@ -843,13 +1066,18 @@ class Launcher:
         self.tray = None
         self.root = tk.Tk()
         self.root.title(t("app_title", self.lang))
-        self.root.protocol("WM_DELETE_WINDOW", self.hide)
+        self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        self.root.minsize(640, 420)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.host = tk.StringVar(value=settings.host)
         self.port = tk.StringVar(value=str(settings.port))
         self.master_key = tk.StringVar(value=settings.master_key)
         self.language = tk.StringVar(value=settings.language)
         self.autostart = tk.BooleanVar(value=autostart_enabled())
+        self.minimize_on_close = tk.BooleanVar(value=settings.minimize_on_close)
         self.status = tk.StringVar(value=t("status_stopped", self.lang))
+        self._status_running: Final = False
+        self._status_blink_on = False
         self.quota_stop = threading.Event()
         self._quota: QuotaPoller | None = None
         self.quota_updated = tk.StringVar(value=t("quota_stopped", self.lang))
@@ -862,22 +1090,25 @@ class Launcher:
         self.fb_from = tk.StringVar()
         self.fb_to = tk.StringVar()
         self._log_lines: deque[str] = deque(maxlen=500)
+        self._failed_models: Final[set[str]] = set()
         self._build_form()
         self._refresh_rows()
         self._start_log_tail()
+        self.root.after(STATUS_BLINK_INTERVAL_MS, self._blink_status)
 
     def _build_form(self) -> None:
         lang = self.lang
         outer = ttk.Frame(self.root, padding=12)
         outer.grid(row=0, column=0, sticky="nsew")
-        outer.grid_columnconfigure(0, weight=3)
-        outer.grid_columnconfigure(1, weight=2)
+        outer.grid_columnconfigure(0, weight=1)
         outer.grid_rowconfigure(0, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
 
         left = ttk.Frame(outer)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left.grid(row=0, column=0, sticky="nsew")
+        left.grid_rowconfigure(3, weight=1)
+        left.grid_columnconfigure(0, weight=1)
 
         grid = ttk.Frame(left)
         grid.grid(row=0, column=0, sticky="w")
@@ -894,6 +1125,9 @@ class Launcher:
         ttk.Checkbutton(grid, text=t("autostart_check", lang), variable=self.autostart).grid(
             row=4, column=0, columnspan=2, sticky="w"
         )
+        ttk.Checkbutton(grid, text=t("minimize_on_close_check", lang), variable=self.minimize_on_close).grid(
+            row=5, column=0, columnspan=2, sticky="w"
+        )
 
         self.config_label = ttk.Label(left, text=t("config_label", lang, path=self.config_path))
         self.config_label.grid(row=1, column=0, sticky="w", pady=(8, 0))
@@ -906,8 +1140,10 @@ class Launcher:
         self._build_models_tab()
         self._build_quota_tab()
         self._build_router_tab()
+        self._build_log_tab()
 
-        ttk.Label(left, textvariable=self.status).grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.status_label = ttk.Label(left, textvariable=self.status)
+        self.status_label.grid(row=4, column=0, sticky="w", pady=(8, 0))
 
         buttons = ttk.Frame(left)
         buttons.grid(row=5, column=0, sticky="w", pady=(8, 0))
@@ -915,30 +1151,22 @@ class Launcher:
         ttk.Button(buttons, text=t("stop", lang), command=self.stop).pack(side="left", padx=6)
         ttk.Button(buttons, text=t("open_log", lang), command=self._open_log).pack(side="left")
 
-        right = ttk.Frame(outer)
-        right.grid(row=0, column=1, sticky="nsew", padx=(12, 0))
-        right.grid_rowconfigure(1, weight=1)
-        right.grid_columnconfigure(0, weight=1)
-        ttk.Label(right, text=t("log_title", lang)).grid(row=0, column=0, sticky="w")
-        ttk.Button(right, text=t("log_clear", lang), command=self._clear_log).grid(row=0, column=1, sticky="e")
-        log_frame = ttk.Frame(right)
-        log_frame.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(4, 0))
-        log_frame.grid_rowconfigure(0, weight=1)
-        log_frame.grid_columnconfigure(0, weight=1)
-        self.log_text = tk.Text(
-            log_frame,
-            height=20,
-            width=50,
-            wrap="none",
-            state="disabled",
-            font=("Consolas", 9),
-        )
-        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=scrollbar.set)
-        self.log_text.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.log_text.insert("1.0", t("log_empty", lang))
-        self.log_text.configure(state="disabled")
+    @staticmethod
+    def _setup_columns(tree: ttk.Treeview, columns: Sequence[tuple[str, str, int]], lang: str) -> None:
+        for column, title_key, width in columns:
+            tree.heading(column, text=t(title_key, lang))
+            tree.column(column, width=width, minwidth=60, stretch=True)
+
+        total_base = sum(width for _column, _key, width in columns)
+
+        def scale_columns(event: tk.Event) -> None:
+            available = event.width
+            if available <= 0:
+                return
+            for column, base in zip(columns, (w for _c, _k, w in columns)):
+                tree.column(column, width=max(60, int(available * base / total_base)))
+
+        tree.bind("<Configure>", scale_columns, add=True)
 
     def _build_models_tab(self) -> None:
         lang = self.lang
@@ -947,14 +1175,14 @@ class Launcher:
         self.tree = ttk.Treeview(
             tab, columns=("model_name", "model", "api_key", "api_base"), show="headings", height=7
         )
-        for column, title_key, width in (
-            ("model_name", "col_model_name", 160),
-            ("model", "col_model", 220),
-            ("api_key", "col_api_key", 200),
+        model_columns: Final = (
+            ("model_name", "col_model_name", 130),
+            ("model", "col_model", 210),
+            ("api_key", "col_api_key", 170),
             ("api_base", "col_api_base", 220),
-        ):
-            self.tree.heading(column, text=t(title_key, lang))
-            self.tree.column(column, width=width)
+        )
+        self._setup_columns(self.tree, model_columns, lang)
+        self._configure_failed_tag()
         self.tree.grid(row=0, column=0, sticky="nsew")
 
         rows = ttk.Frame(tab)
@@ -963,6 +1191,7 @@ class Launcher:
         ttk.Button(rows, text=t("delete_selected", lang), command=self._delete_row).pack(side="left", padx=6)
         ttk.Button(rows, text=t("save", lang), command=self._save_rows).pack(side="left")
         tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
 
     def _build_quota_tab(self) -> None:
         lang = self.lang
@@ -974,7 +1203,7 @@ class Launcher:
             show="headings",
             height=12,
         )
-        for column, title_key, width in (
+        quota_columns: Final = (
             ("key", "col_key", 170),
             ("model", "col_model", 180),
             ("state", "col_state", 90),
@@ -984,9 +1213,8 @@ class Launcher:
             ("cooled", "col_cooled", 110),
             ("ok_fail", "col_ok_fail", 90),
             ("rpd_left", "col_rpd_left", 110),
-        ):
-            self.quota_tree.heading(column, text=t(title_key, lang))
-            self.quota_tree.column(column, width=width)
+        )
+        self._setup_columns(self.quota_tree, quota_columns, lang)
         self.quota_tree.grid(row=0, column=0, sticky="nsew")
 
         bar = ttk.Frame(tab)
@@ -994,6 +1222,7 @@ class Launcher:
         ttk.Button(bar, text=t("quota_refresh", lang), command=self._quota_refresh).pack(side="left")
         ttk.Label(bar, textvariable=self.quota_updated).pack(side="left", padx=8)
         tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
 
     def _build_router_tab(self) -> None:
         lang = self.lang
@@ -1006,6 +1235,7 @@ class Launcher:
         self.router_allowed_fails.set(str(settings.allowed_fails))
         self.router_cooldown_time.set(str(settings.cooldown_time))
         self.router_pre_call.set(settings.enforce_model_rate_limits)
+        tab.grid_columnconfigure(0, weight=1)
 
         grid = ttk.Frame(tab)
         grid.grid(row=0, column=0, sticky="w")
@@ -1048,6 +1278,49 @@ class Launcher:
         ttk.Button(fb_row, text=t("router_del_row", lang), command=self._delete_fallback).pack(side="left", padx=6)
         save_button = ttk.Button(tab, text=t("router_save", lang), command=self._save_router)
         save_button.grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+    def _build_log_tab(self) -> None:
+        lang = self.lang
+        tab = ttk.Frame(self.notebook)
+        self.notebook.add(tab, text=t("tab_logs", lang))
+        header = ttk.Frame(tab)
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        ttk.Label(header, text=t("log_title", lang)).grid(row=0, column=0, sticky="w")
+        ttk.Button(header, text=t("log_clear", lang), command=self._clear_log).grid(row=0, column=1, sticky="e")
+        log_frame = ttk.Frame(tab)
+        log_frame.grid(row=1, column=0, sticky="nsew", pady=(4, 0))
+        log_frame.grid_rowconfigure(0, weight=1)
+        log_frame.grid_columnconfigure(0, weight=1)
+        self.log_text = tk.Text(
+            log_frame,
+            height=20,
+            width=50,
+            wrap="none",
+            state="disabled",
+            font=("Consolas", 9),
+        )
+        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.log_text.insert("1.0", t("log_empty", lang))
+        self.log_text.configure(state="disabled")
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+
+    def _set_status(self, text: str, *, running: bool = False) -> None:
+        self._status_running = running
+        self.status.set(text)
+        if not running:
+            self._status_blink_on = False
+            self.status_label.configure(foreground="")
+
+    def _blink_status(self) -> None:
+        if self._status_running:
+            self._status_blink_on = not self._status_blink_on
+            self.status_label.configure(foreground=STATUS_BLINK_COLOR if self._status_blink_on else "")
+        self.root.after(STATUS_BLINK_INTERVAL_MS, self._blink_status)
 
     def _add_fallback(self) -> None:
         group = self.fb_from.get().strip()
@@ -1099,7 +1372,7 @@ class Launcher:
                 fallbacks=fallbacks,
             ),
         )
-        self.status.set(t("status_router_saved", lang))
+        self._set_status(t("status_router_saved", lang))
 
     def _start_quota_poller(self, settings: Settings) -> None:
         self.quota_stop.clear()
@@ -1223,7 +1496,10 @@ class Launcher:
             ("rpd_left", "col_rpd_left"),
         ):
             self.quota_tree.heading(column, text=t(title_key, lang))
-        self.status.set(t("status_stopped", lang))
+        if self.process.running():
+            self._set_status(t("status_running", lang, port=int(self.port.get())), running=True)
+        else:
+            self._set_status(t("status_stopped", lang))
 
     def _refresh_rows(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -1235,7 +1511,33 @@ class Launcher:
                 display = f"{masked[:6]}...{masked[-4:]}"
             else:
                 display = masked
-            self.tree.insert("", "end", values=(row.model_name, row.model, display, row.api_base))
+            self.tree.insert(
+                "",
+                "end",
+                values=(row.model_name, row.model, display, row.api_base),
+                tags=(FAILED_TAG,) if _bare_model(row.model) in self._failed_models else (),
+            )
+
+    def _configure_failed_tag(self) -> None:
+        failed_font: Final = tkfont.Font(root=self.tree)
+        failed_font.configure(overstrike=1)
+        self.tree.tag_configure(FAILED_TAG, foreground=FAILED_FOREGROUND, font=failed_font)
+        self.tree.bind("<<TreeviewSelect>>", self._on_model_tree_select)
+
+    def _mark_failed_models(self, failed: Sequence[str]) -> None:
+        self._failed_models.clear()
+        self._failed_models.update(_bare_model(model) for model in failed)
+        for item in self.tree.get_children():
+            values = self.tree.item(item, "values")
+            model = str(values[1]) if len(values) > 1 else ""
+            self.tree.item(item, tags=(FAILED_TAG,) if _bare_model(model) in self._failed_models else ())
+
+    def _on_model_tree_select(self, _event: tk.Event) -> None:
+        blocked = tuple(
+            item for item in self.tree.selection() if FAILED_TAG in self.tree.item(item, "tags")
+        )
+        if blocked:
+            self.tree.selection_remove(*blocked)
 
     def _add_row(self) -> None:
         lang = self.lang
@@ -1252,17 +1554,62 @@ class Launcher:
         base_url = tk.StringVar(value="http://127.0.0.1:1234/v1")
         hint = tk.StringVar(value=t("hint_fetch", lang))
 
-        ttk.Label(window, text=t("label_provider", lang)).grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        provider_box = ttk.Combobox(window, textvariable=provider, values=[provider_display_name(p, lang) for p in PROVIDERS], width=20, state="readonly")
-        provider_box.grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        free_plan_var = tk.BooleanVar(value=False)
+        fetched_models: list[str] = []
+        failed_models: set[str] = set()
+        frozen: set[str] = set()
+        check_vars: dict[str, tk.BooleanVar] = {}
 
-        key_row = ttk.Frame(window)
-        key_row.grid(row=2, column=1, sticky="w")
+        provider_row = ttk.Frame(window)
+        provider_row.grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        ttk.Label(window, text=t("label_provider", lang)).grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        provider_box = ttk.Combobox(provider_row, textvariable=provider, values=[provider_display_name(p, lang) for p in PROVIDERS], width=20, state="readonly")
+        provider_box.pack(side="left")
+        free_plan_check = ttk.Checkbutton(
+            provider_row,
+            text=t("free_plan_check", lang),
+            variable=free_plan_var,
+            command=lambda: _apply_free_plan(),
+        )
+        free_plan_check.pack(side="left", padx=(8, 0))
         url_row = ttk.Frame(window)
         url_row.grid(row=1, column=1, sticky="w")
         url_entry = ttk.Entry(url_row, textvariable=base_url, width=36)
+        url_entry.grid(row=0, column=0)
         ttk.Label(window, text=t("label_base_url", lang)).grid(row=1, column=0, sticky="w", padx=8, pady=4)
 
+        key_area = ttk.Frame(window)
+        key_area.grid(row=2, column=1, sticky="w")
+        keys_frame = ttk.Frame(key_area)
+        keys_frame.pack(anchor="w")
+        key_buttons = ttk.Frame(key_area)
+        key_buttons.pack(anchor="w", pady=(2, 0))
+        key_rows: list[tuple[ttk.Frame, ttk.Button, tk.StringVar]] = []
+
+        def sync_key_rows() -> None:
+            for _frame, minus, _var in key_rows:
+                minus.configure(state="normal" if len(key_rows) > 1 else "disabled")
+
+        def add_key_row(initial: tk.StringVar | None = None) -> None:
+            key_var = initial if initial is not None else tk.StringVar()
+            frame = ttk.Frame(keys_frame)
+            minus = ttk.Button(frame, text=KEY_REMOVE_LABEL, width=3)
+            minus.configure(command=lambda target=frame: remove_key_row(target))
+            ttk.Entry(frame, textvariable=key_var, width=36).pack(side="left")
+            minus.pack(side="left", padx=(2, 0))
+            frame.pack(fill="x")
+            key_rows.append((frame, minus, key_var))
+            sync_key_rows()
+
+        def remove_key_row(frame: ttk.Frame) -> None:
+            index = next(i for i, (row_frame, _minus, _var) in enumerate(key_rows) if row_frame is frame)
+            del key_rows[index]
+            frame.destroy()
+            sync_key_rows()
+
+        add_key_row(api_key)
+        ttk.Button(keys_frame, text=KEY_ADD_LABEL, width=3, command=add_key_row).pack(anchor="w", pady=(2, 0))
+        ttk.Label(keys_frame, text=t("multi_key_hint", lang), foreground="gray").pack(anchor="w", pady=(2, 0))
         def provider_key(label: str) -> str:
             for p in PROVIDERS:
                 if provider_display_name(p, lang) == label:
@@ -1270,8 +1617,7 @@ class Launcher:
             return label
 
         def show_provider_fields() -> None:
-            key = provider_key(provider.get())
-            if key == LOCAL_PROVIDER:
+            if provider_key(provider.get()) == LOCAL_PROVIDER:
                 url_entry.grid(row=0, column=0)
                 hint.set(t("hint_local", lang))
             else:
@@ -1280,34 +1626,76 @@ class Launcher:
 
         provider_box.bind("<<ComboboxSelected>>", lambda _event: show_provider_fields())
 
-        ttk.Entry(key_row, textvariable=api_key, width=36).pack(side="left")
-        check_vars: dict[str, tk.BooleanVar] = {}
-        fetched_models: list[str] = []
-
         def toggle_all() -> None:
-            new_state = not all(var.get() for var in check_vars.values()) if check_vars else True
-            for var in check_vars.values():
-                var.set(new_state)
-            _bind_check_tags()
+            selectable: Final = [model for model, _var in check_vars.items() if model not in frozen]
+            new_state = not all(check_vars[model].get() for model in selectable) if check_vars else True
+            for model in selectable:
+                check_vars[model].set(new_state)
+            _refresh_model_rows()
 
-        ttk.Button(key_row, text="All", width=4, command=toggle_all).pack(side="left", padx=(2, 0))
+        ttk.Button(key_buttons, text="All", width=4, command=toggle_all).pack(side="left", padx=(2, 0))
 
-        fetch_button = ttk.Button(
-            key_row,
-            text=t("fetch_models", lang),
-            command=lambda: self._fill_models(
+        def refresh_models() -> None:
+            selected: Final = provider_key(provider.get())
+            key_value: Final = api_key.get().strip()
+            url_value: Final = base_url.get().strip()
+            if not key_value and selected != LOCAL_PROVIDER:
+                hint.set(t("error_key_required", lang))
+                return
+            if selected == LOCAL_PROVIDER and not url_value:
+                hint.set(t("error_url_required", lang))
+                return
+            fetch_button.state(["disabled"])
+            hint.set(t("hint_fetching", lang))
+
+            def worker() -> None:
+                try:
+                    models = fetch_provider_models(selected, key_value, url_value, lang)
+                except Exception as error:
+                    message = t("fetch_fail", lang, message=f"{type(error).__name__}: {error}")
+                    self.root.after(0, lambda: hint.set(message))
+                    self.root.after(0, lambda: fetch_button.state(["!disabled"]))
+                    return
+                names = tuple(model.split("/", 1)[1] for model in models)
+                self.root.after(0, lambda: fetch_button.state(["!disabled"]))
+                self.root.after(0, lambda: hint.set(t("fetch_success", lang, count=len(names))))
+                self.root.after(0, lambda: model_box.configure(values=names))
+                self.root.after(
+                    0,
+                    lambda: self._populate_check_tree(
+                        models,
+                        check_tree,
+                        check_vars,
+                        fetched_models,
+                        frozen,
+                        failed_models,
+                        lang,
+                        free_plan_var,
+                    ),
+                )
+                self.root.after(0, _refresh_model_rows)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        fetch_button = ttk.Button(key_buttons, text=t("fetch_models", lang), command=refresh_models)
+        fetch_button.pack(side="left", padx=4)
+
+        def run_probe() -> None:
+            self._probe_models(
                 provider_key(provider.get()),
                 api_key.get().strip(),
                 base_url.get().strip(),
-                fetch_button,
-                hint,
-                model_box,
-                check_tree,
+                provider_model.get().strip(),
                 check_vars,
-                fetched_models,
-            ),
-        )
-        fetch_button.pack(side="left", padx=4)
+                probe_status,
+                probe_button,
+                window,
+                _mark_failed_models,
+            )
+
+        probe_button = ttk.Button(key_buttons, text=t("probe_models", lang), command=run_probe)
+        probe_button.pack(side="left", padx=4)
+        ttk.Label(key_buttons, text=t("free_plan_hint", lang), foreground="gray").pack(side="left", padx=4)
         ttk.Label(window, text=t("label_api_key", lang)).grid(row=2, column=0, sticky="w", padx=8, pady=4)
 
         ttk.Label(window, text=t("label_name", lang)).grid(row=3, column=0, sticky="w", padx=8, pady=4)
@@ -1319,6 +1707,11 @@ class Launcher:
 
         status = ttk.Label(window, textvariable=hint)
         status.grid(row=5, column=1, sticky="w", padx=8)
+
+        probe_status = tk.StringVar()
+        ttk.Label(window, textvariable=probe_status, wraplength=420).grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 0)
+        )
 
         rotate_frame = ttk.Frame(window)
         rotate_frame.grid(row=6, column=0, columnspan=2, sticky="nsew", padx=8, pady=(8, 0))
@@ -1333,6 +1726,9 @@ class Launcher:
         check_tree.pack(side="left", fill="both", expand=True)
         check_scroll.pack(side="right", fill="y")
 
+        auto_select_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rotate_frame, text=t("auto_select_multi_models", lang), variable=auto_select_var).pack(anchor="w", pady=(4, 0))
+
         group_frame = ttk.Frame(rotate_frame)
         group_frame.pack(fill="x", pady=(4, 0))
         ttk.Label(group_frame, text=t("rotate_group_name", lang)).pack(side="left")
@@ -1342,125 +1738,203 @@ class Launcher:
         provider.set(provider_display_name("gemini", lang))
         show_provider_fields()
 
-        def _bind_check_tags() -> None:
-            for model, var in check_vars.items():
-                check_tree.item(model, tags=("checked",) if var.get() else ("unchecked",))
-
         check_tree.tag_configure("checked", foreground="green")
         check_tree.tag_configure("unchecked", foreground="gray")
+        free_font: Final = tkfont.Font(root=check_tree)
+        free_font.configure(overstrike=1)
+        check_tree.tag_configure(FREE_PLAN_TAG, foreground=FAILED_FOREGROUND, font=free_font)
+
+        def _apply_free_plan() -> None:
+            zeroed: Final = self._zero_limit_models(free_plan_var.get())
+            frozen.clear()
+            for model in fetched_models:
+                if _bare_model(model) in zeroed:
+                    frozen.add(model)
+                    check_vars[model].set(False)
+            _refresh_model_rows()
+
+        def _refresh_model_rows() -> None:
+            for model, var in check_vars.items():
+                if model in frozen or model in failed_models:
+                    check_tree.item(model, text=check_row_text(model, lang, False), tags=(FREE_PLAN_TAG,))
+                    continue
+                check_tree.item(
+                    model,
+                    text=check_row_text(model, lang, var.get()),
+                    tags=("checked",) if var.get() else ("unchecked",),
+                )
+
+        def _mark_failed_models(failed: Sequence[str]) -> None:
+            failed_models.clear()
+            failed_models.update(model for model in failed if model in check_vars)
+            _refresh_model_rows()
 
         def _on_tree_click(event: tk.Event) -> None:
             item = check_tree.identify_row(event.y)
-            if not item or item not in check_vars:
+            if not item or item not in check_vars or item in frozen:
                 return
             check_vars[item].set(not check_vars[item].get())
-            _bind_check_tags()
+            _refresh_model_rows()
 
         check_tree.bind("<Button-1>", _on_tree_click)
 
         def commit() -> None:
             model_name: Final = name.get().strip()
             provider_model_name: Final = provider_model.get().strip()
-            key: Final = api_key.get().strip()
-            local: Final = provider_key(provider.get()) == LOCAL_PROVIDER
             prov_key: Final = provider_key(provider.get())
+            checked: Final = tuple(m for m, var in check_vars.items() if var.get())
+            keys: Final = tuple(var.get().strip() for _frame, _minus, var in key_rows)
 
-            checked = [m for m, var in check_vars.items() if var.get()]
-
-            if checked:
-                group: Final = group_name.get().strip() or model_name or f"{prov_key}-group"
-                new_rows: list[Deployment] = []
-                for model in checked:
-                    bare = model.split("/", 1)[1] if "/" in model else model
-                    row_model = prefix_model(prov_key, bare)
-                    row_name = f"{group}-{bare}"
-                    if local:
-                        try:
-                            row = local_deployment(row_name, row_model, key, base_url.get(), lang)
-                        except ValueError as error:
-                            messagebox.showerror(t("label_base_url", lang), str(error), parent=window)
-                            return
-                    else:
-                        row = Deployment(row_name, row_model, key)
-                    new_rows.append(row)
-                existing = read_deployments(self.config_path)
-                write_deployments(self.config_path, existing + tuple(new_rows))
-                window.destroy()
-                self._refresh_rows()
-                return
-
-            if not model_name or not provider_model_name:
+            if not checked and (not model_name or not provider_model_name):
                 messagebox.showerror(t("key_input_title", lang), t("error_required", lang), parent=window)
                 return
             try:
-                row = (
-                    local_deployment(model_name, provider_model_name, key, base_url.get(), lang)
-                    if local
-                    else Deployment(model_name, provider_model_name, key)
+                rows: Final = deployment_rows_for(
+                    prov_key,
+                    model_name,
+                    provider_model_name,
+                    keys,
+                    base_url.get(),
+                    checked,
+                    group_name.get().strip() or model_name or f"{prov_key}-group",
+                    lang,
+                    auto_select_var.get(),
                 )
             except ValueError as error:
                 messagebox.showerror(t("label_base_url", lang), str(error), parent=window)
                 return
-            row = Deployment(row.model_name, prefix_model(prov_key, row.model), row.api_key, row.api_base)
-            rows = read_deployments(self.config_path)
-            write_deployments(self.config_path, rows + (row,))
+            write_deployments(self.config_path, read_deployments(self.config_path) + rows)
             window.destroy()
             self._refresh_rows()
 
         ttk.Button(window, text=t("add", lang), command=commit).grid(row=7, column=1, sticky="e", padx=8, pady=8)
 
-    def _fill_models(
+    def _zero_limit_models(self, enabled: bool) -> frozenset[str]:
+        if not enabled:
+            return frozenset()
+        try:
+            port = int(self.port.get())
+        except ValueError:
+            return frozenset()
+        try:
+            endpoints = fetch_model_info(port, self.master_key.get().strip())
+        except Exception:
+            return frozenset()
+        return zero_limit_models(endpoints)
+
+    def _populate_check_tree(
+        self,
+        models: tuple[str, ...],
+        check_tree: ttk.Treeview,
+        check_vars: dict[str, tk.BooleanVar],
+        fetched_models: list[str],
+        frozen: set[str],
+        failed: set[str],
+        lang: str,
+        free_plan_var: tk.BooleanVar,
+    ) -> None:
+        for item in check_tree.get_children():
+            check_tree.delete(item)
+        check_vars.clear()
+        fetched_models.clear()
+        frozen.clear()
+        failed.clear()
+        zeroed: Final = self._zero_limit_models(free_plan_var.get())
+        for model in models:
+            var = tk.BooleanVar(value=False)
+            check_vars[model] = var
+            fetched_models.append(model)
+            if _bare_model(model) in zeroed:
+                frozen.add(model)
+            tags: Final = (FREE_PLAN_TAG,) if model in frozen else ("unchecked",)
+            check_tree.insert(
+                "",
+                "end",
+                iid=model,
+                text=check_row_text(model, lang, False),
+                tags=tags,
+            )
+
+    def _probe_models(
         self,
         provider: str,
         api_key: str,
         base_url: str,
-        button: ttk.Button,
-        hint: tk.StringVar,
-        model_box: ttk.Combobox,
-        check_tree: ttk.Treeview,
+        single_model: str,
         check_vars: dict[str, tk.BooleanVar],
-        fetched_models: list[str],
+        probe_status: tk.StringVar,
+        button: ttk.Button,
+        parent: tk.Toplevel,
+        mark_failed: Callable[[Sequence[str]], None] | None = None,
     ) -> None:
         lang = self.lang
-        if not api_key and provider != LOCAL_PROVIDER:
-            hint.set(t("error_key_required", lang))
+        checked: Final = tuple(model for model, var in check_vars.items() if var.get())
+        targets: Final = checked or ((single_model,) if single_model else ())
+        if not targets:
+            probe_status.set(t("probe_none_selected", lang))
             return
-        if provider == LOCAL_PROVIDER and not base_url:
-            hint.set(t("error_url_required", lang))
+        if not messagebox.askyesno(t("probe_confirm_title", lang), t("probe_confirm_message", lang), parent=parent):
             return
         button.state(["disabled"])
-        hint.set(t("hint_fetching", lang))
+        probe_status.set(t("probe_running", lang))
+        total: Final = len(targets)
+
+        def report(results: Sequence[str], failed: Sequence[str]) -> None:
+            self._show_probe_results(parent, results)
+            if mark_failed is not None:
+                mark_failed(failed)
+            else:
+                self._mark_failed_models(failed)
+            probe_status.set(t("probe_done", lang, total=total))
 
         def done() -> None:
             button.state(["!disabled"])
 
         def worker() -> None:
-            try:
-                models = fetch_provider_models(provider, api_key, base_url, lang)
-            except Exception as error:
-                message = t("fetch_fail", lang, message=f"{type(error).__name__}: {error}")
-                self.root.after(0, lambda: hint.set(message))
-                self.root.after(0, done)
-                return
-            names = tuple(m.split("/", 1)[1] for m in models)
+            results: list[str] = []
+            failed: list[str] = []
+            for index, model in enumerate(targets, start=1):
+                self.root.after(
+                    0,
+                    lambda i=index, m=model: probe_status.set(
+                        t("probe_running_detail", lang, index=i, total=total, model=m)
+                    ),
+                )
+                if index > 1:
+                    time.sleep(PROBE_DELAY_SECONDS)
+                ok, message = self._probe_one(model, provider, api_key, base_url, lang)
+                results.append(message)
+                if not ok:
+                    failed.append(model)
+            self.root.after(0, lambda: report(tuple(results), tuple(failed)))
             self.root.after(0, done)
-            self.root.after(0, lambda: hint.set(t("fetch_success", lang, count=len(names))))
-            self.root.after(0, lambda: model_box.configure(values=names))
-            self.root.after(0, lambda: _populate_check_tree(models))
-
-        def _populate_check_tree(models: tuple[str, ...]) -> None:
-            for item in check_tree.get_children():
-                check_tree.delete(item)
-            check_vars.clear()
-            fetched_models.clear()
-            for model in models:
-                var = tk.BooleanVar(value=False)
-                check_vars[model] = var
-                fetched_models.append(model)
-                short = model.split("/", 1)[1] if "/" in model else model
-                check_tree.insert("", "end", iid=model, text=f"  {short}")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _probe_one(self, model: str, provider: str, api_key: str, base_url: str, lang: str) -> tuple[bool, str]:
+        try:
+            probe_model(provider, model, api_key, base_url if provider in (LOCAL_PROVIDER, "other") else "")
+        except Exception as error:
+            return False, t("probe_fail", lang, model=model, message=f"{type(error).__name__}: {error}")
+        return True, t("probe_ok", lang, model=model)
+
+    def _show_probe_results(self, parent: tk.Misc, results: Sequence[str]) -> None:
+        dialog: Final = tk.Toplevel(parent)
+        dialog.title(t("probe_results_title", self.lang))
+        dialog.geometry("560x380")
+        dialog.transient(parent)
+        body: Final = ttk.Frame(dialog)
+        body.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        text: Final = tk.Text(body, wrap="word", height=16, state="disabled")
+        scroll: Final = ttk.Scrollbar(body, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        text.configure(state="normal")
+        text.insert("1.0", "\n".join(results))
+        text.configure(state="disabled")
+        ttk.Button(dialog, text=t("probe_close", self.lang), command=dialog.destroy).pack(pady=8)
+        dialog.lift()
 
     def _delete_row(self) -> None:
         lang = self.lang
@@ -1536,7 +2010,7 @@ class Launcher:
         lang = self.lang
         rows = self._current_rows_from_tree()
         write_deployments(self.config_path, rows)
-        self.status.set(t("status_saved", lang))
+        self._set_status(t("status_saved", lang))
         self._refresh_rows()
 
     def _open_config(self) -> None:
@@ -1562,59 +2036,67 @@ class Launcher:
             port=port,
             master_key=self.master_key.get().strip(),
             language=lang,
+            minimize_on_close=self.minimize_on_close.get(),
         )
 
     def start(self) -> None:
         lang = self.lang
         if self._has_unsaved_changes():
-            if messagebox.askyesno(t("unsaved_title", lang), t("unsaved_message", lang)):
-                self._save_rows()
-                settings = self._validated_settings()
-                if settings is not None:
-                    settings.save(self.config_path)
-            else:
+            if not messagebox.askyesno(t("unsaved_title", lang), t("unsaved_message", lang)):
                 return
+            self._save_rows()
+
+        settings = self._validated_settings()
+        if settings is None:
+            return
 
         if self.process.running():
             if messagebox.askyesno(t("app_title", lang), t("restart_prompt", lang)):
                 self.stop()
             else:
-                self.status.set(t("status_already_running", lang))
+                self._set_status(t("status_already_running", lang))
                 return
 
-        settings = self._validated_settings()
-        if settings is None:
-            return
         if not settings.master_key:
             messagebox.showwarning(t("master_key_title", lang), unauthenticated_warning(settings.host, lang))
         settings.save(self.config_path)
-        set_autostart(self.autostart.get())
+        threading.Thread(target=self._start_worker, args=(settings, bool(self.autostart.get())), daemon=True).start()
+
+    def _start_worker(self, settings: Settings, autostart: bool) -> None:
+        lang = self.lang
         try:
+            set_autostart(autostart)
             self.process.start(self.config_path, settings, self.log_path)
-        except (OSError, RuntimeError) as error:
-            messagebox.showerror(t("error_start_failed", lang), str(error))
+        except (OSError, RuntimeError, VenvError, subprocess.SubprocessError) as error:
+            self.root.after(0, lambda: messagebox.showerror(t("error_start_failed", lang), str(error)))
             return
-        self.status.set(t("status_starting", lang, host=settings.host, port=settings.port, log=LOG_NAME))
-        threading.Thread(target=self._watch_startup, args=(settings,), daemon=True).start()
+        self.root.after(0, lambda: self._set_status(t("status_starting", lang, host=settings.host, port=settings.port, log=LOG_NAME)))
+        self._watch_startup(settings)
 
     def _watch_startup(self, settings: Settings) -> None:
         lang = self.lang
         for _ in range(90):
             if health_ok(settings.port):
-                self.status.set(t("status_running", lang, port=settings.port))
+                self.root.after(0, lambda: self._set_status(t("status_running", lang, port=settings.port), running=True))
                 self.root.after(0, lambda: self._start_quota_poller(settings))
                 return
             if not self.process.running():
-                self.status.set(t("status_failed", lang, log=LOG_NAME))
+                self.root.after(0, lambda: self._set_status(t("status_failed", lang, log=LOG_NAME)))
                 return
             threading.Event().wait(2)
-        self.status.set(t("status_failed_check", lang))
+        self.root.after(0, lambda: self._set_status(t("status_failed_check", lang)))
 
     def stop(self) -> None:
         self.process.stop()
         self.quota_stop.set()
         self.quota_updated.set(t("quota_stopped", self.lang))
-        self.status.set(t("status_stopped", self.lang))
+        self._set_status(t("status_stopped", self.lang))
+
+    def _on_close(self) -> None:
+        if self.minimize_on_close.get():
+            self.root.iconify()
+            return
+        self.hide()
 
     def hide(self) -> None:
         if not self._ensure_tray():
