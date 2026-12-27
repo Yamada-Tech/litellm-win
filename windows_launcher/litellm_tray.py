@@ -56,6 +56,20 @@ PROBE_MESSAGE: Final = "ping"
 
 FAILED_TAG: Final = "failed"
 FAILED_FOREGROUND: Final = "#ff0000"
+
+GEMINI_FREE_PLAN_EXCLUDED_MODES: Final = frozenset(
+    {"realtime", "video_generation", "image_generation", "audio_speech", "audio_transcription"}
+)
+
+GEMINI_FREE_PLAN_EXCLUDED_SOURCE: Final = "https://ai.google.dev/gemini-api/docs/pricing"
+
+
+def gemini_free_plan_excluded_models() -> frozenset[str]:
+    return frozenset(
+        _bare_model(model)
+        for model, entry in cost_map().items()
+        if entry.get("litellm_provider") == "gemini" and entry.get("mode") in GEMINI_FREE_PLAN_EXCLUDED_MODES
+    )
 FREE_PLAN_TAG: Final = "free_plan"
 
 QUOTA_POLL_INTERVAL_SECONDS: Final = 15
@@ -853,11 +867,12 @@ def fetch_model_info(port: int, master_key: str) -> tuple[ModelEndpoint, ...]:
 
 
 def zero_limit_models(endpoints: Sequence[ModelEndpoint]) -> frozenset[str]:
-    return frozenset(
+    zeroed = frozenset(
         _bare_model(endpoint.model)
         for endpoint in endpoints
         if endpoint.rpm == 0 or endpoint.tpm == 0
     )
+    return zeroed if endpoints else gemini_free_plan_excluded_models()
 
 
 def _scrape_metrics(port: int, master_key: str) -> str | None:
@@ -1571,17 +1586,20 @@ class Launcher:
             variable=free_plan_var,
             command=lambda: _apply_free_plan(),
         )
-        free_plan_check.pack(side="left", padx=(8, 0))
+        free_plan_check.pack(side="right", padx=(8, 0))
         url_row = ttk.Frame(window)
-        url_row.grid(row=1, column=1, sticky="w")
-        url_entry = ttk.Entry(url_row, textvariable=base_url, width=36)
+        url_row.grid(row=2, column=1, sticky="w")
+        url_entry = ttk.Entry(url_row, textvariable=base_url, width=40)
         url_entry.grid(row=0, column=0)
-        ttk.Label(window, text=t("label_base_url", lang)).grid(row=1, column=0, sticky="w", padx=8, pady=4)
+        ttk.Label(window, text=t("label_base_url", lang)).grid(row=2, column=0, sticky="w", padx=8, pady=4)
+
+        ttk.Label(window, text=t("label_name", lang)).grid(row=3, column=0, sticky="w", padx=8, pady=4)
+        ttk.Entry(window, textvariable=name, width=48).grid(row=3, column=1, sticky="w", padx=8, pady=4)
 
         key_area = ttk.Frame(window)
-        key_area.grid(row=2, column=1, sticky="w")
-        keys_frame = ttk.Frame(key_area)
-        keys_frame.pack(anchor="w")
+        key_area.grid(row=4, column=1, sticky="w")
+        key_rows_frame = ttk.Frame(key_area)
+        key_rows_frame.pack(anchor="w")
         key_buttons = ttk.Frame(key_area)
         key_buttons.pack(anchor="w", pady=(2, 0))
         key_rows: list[tuple[ttk.Frame, ttk.Button, tk.StringVar]] = []
@@ -1592,10 +1610,11 @@ class Launcher:
 
         def add_key_row(initial: tk.StringVar | None = None) -> None:
             key_var = initial if initial is not None else tk.StringVar()
-            frame = ttk.Frame(keys_frame)
+            frame = ttk.Frame(key_rows_frame)
             minus = ttk.Button(frame, text=KEY_REMOVE_LABEL, width=3)
             minus.configure(command=lambda target=frame: remove_key_row(target))
-            ttk.Entry(frame, textvariable=key_var, width=36).pack(side="left")
+            api_entry: Final = ttk.Entry(frame, textvariable=key_var, width=36)
+            api_entry.pack(side="left")
             minus.pack(side="left", padx=(2, 0))
             frame.pack(fill="x")
             key_rows.append((frame, minus, key_var))
@@ -1608,8 +1627,9 @@ class Launcher:
             sync_key_rows()
 
         add_key_row(api_key)
-        ttk.Button(keys_frame, text=KEY_ADD_LABEL, width=3, command=add_key_row).pack(anchor="w", pady=(2, 0))
-        ttk.Label(keys_frame, text=t("multi_key_hint", lang), foreground="gray").pack(anchor="w", pady=(2, 0))
+        ttk.Button(key_rows_frame, text=KEY_ADD_LABEL, width=3, command=add_key_row).pack(anchor="w", pady=(2, 0))
+        ttk.Label(key_rows_frame, text=t("multi_key_hint", lang), foreground="gray").pack(anchor="w", pady=(2, 0))
+
         def provider_key(label: str) -> str:
             for p in PROVIDERS:
                 if provider_display_name(p, lang) == label:
@@ -1696,25 +1716,21 @@ class Launcher:
         probe_button = ttk.Button(key_buttons, text=t("probe_models", lang), command=run_probe)
         probe_button.pack(side="left", padx=4)
         ttk.Label(key_buttons, text=t("free_plan_hint", lang), foreground="gray").pack(side="left", padx=4)
-        ttk.Label(window, text=t("label_api_key", lang)).grid(row=2, column=0, sticky="w", padx=8, pady=4)
 
-        ttk.Label(window, text=t("label_name", lang)).grid(row=3, column=0, sticky="w", padx=8, pady=4)
-        ttk.Entry(window, textvariable=name, width=48).grid(row=3, column=1, sticky="w", padx=8, pady=4)
-
-        ttk.Label(window, text=t("label_provider_model", lang)).grid(row=4, column=0, sticky="w", padx=8, pady=4)
+        ttk.Label(window, text=t("label_provider_model", lang)).grid(row=5, column=0, sticky="w", padx=8, pady=4)
         model_box = ttk.Combobox(window, textvariable=provider_model, width=48)
-        model_box.grid(row=4, column=1, sticky="w", padx=8, pady=4)
+        model_box.grid(row=5, column=1, sticky="w", padx=8, pady=4)
 
         status = ttk.Label(window, textvariable=hint)
-        status.grid(row=5, column=1, sticky="w", padx=8)
+        status.grid(row=6, column=1, sticky="w", padx=8)
 
         probe_status = tk.StringVar()
         ttk.Label(window, textvariable=probe_status, wraplength=420).grid(
-            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 0)
+            row=6, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 0)
         )
 
         rotate_frame = ttk.Frame(window)
-        rotate_frame.grid(row=6, column=0, columnspan=2, sticky="nsew", padx=8, pady=(8, 0))
+        rotate_frame.grid(row=7, column=0, columnspan=2, sticky="nsew", padx=8, pady=(8, 0))
         ttk.Label(rotate_frame, text=t("rotate_models", lang)).pack(anchor="w")
         ttk.Label(rotate_frame, text=t("rotate_hint", lang), foreground="gray").pack(anchor="w", pady=(0, 4))
 
@@ -1754,15 +1770,34 @@ class Launcher:
             _refresh_model_rows()
 
         def _refresh_model_rows() -> None:
-            for model, var in check_vars.items():
-                if model in frozen or model in failed_models:
-                    check_tree.item(model, text=check_row_text(model, lang, False), tags=(FREE_PLAN_TAG,))
-                    continue
-                check_tree.item(
-                    model,
-                    text=check_row_text(model, lang, var.get()),
-                    tags=("checked",) if var.get() else ("unchecked",),
-                )
+            for model in check_vars:
+                check_tree.item(model, text=check_row_text(model, lang, _row_selected(model)), tags=_row_tags(model))
+
+        def _zeroed_for_fetch() -> frozenset[str]:
+            if free_plan_var.get():
+                return self._zero_limit_models(True)
+            return gemini_free_plan_excluded_models()
+
+            zeroed: Final = self._zero_limit_models(free_plan_var.get())
+            frozen.clear()
+            for model in fetched_models:
+                if _bare_model(model) in zeroed:
+                    frozen.add(model)
+                    check_vars[model].set(False)
+            _refresh_model_rows()
+
+        def _blocked(model: str) -> bool:
+            return model in frozen or model in failed_models
+
+        def _row_tags(model: str) -> tuple[str, ...]:
+            return (FREE_PLAN_TAG,) if _blocked(model) else (("checked",) if _row_selected(model) else ("unchecked",))
+
+        def _row_selected(model: str) -> bool:
+            return check_vars[model].get() and not _blocked(model)
+
+        def _refresh_model_rows() -> None:
+            for model in check_vars:
+                check_tree.item(model, text=check_row_text(model, lang, _row_selected(model)), tags=_row_tags(model))
 
         def _mark_failed_models(failed: Sequence[str]) -> None:
             failed_models.clear()
@@ -1771,18 +1806,19 @@ class Launcher:
 
         def _on_tree_click(event: tk.Event) -> None:
             item = check_tree.identify_row(event.y)
-            if not item or item not in check_vars or item in frozen:
+            if not item or item not in check_vars or _blocked(item):
                 return
             check_vars[item].set(not check_vars[item].get())
             _refresh_model_rows()
 
         check_tree.bind("<Button-1>", _on_tree_click)
 
+
         def commit() -> None:
             model_name: Final = name.get().strip()
             provider_model_name: Final = provider_model.get().strip()
             prov_key: Final = provider_key(provider.get())
-            checked: Final = tuple(m for m, var in check_vars.items() if var.get())
+            checked: Final = tuple(m for m, var in check_vars.items() if var.get() and not _blocked(m))
             keys: Final = tuple(var.get().strip() for _frame, _minus, var in key_rows)
 
             if not checked and (not model_name or not provider_model_name):
@@ -1807,7 +1843,7 @@ class Launcher:
             window.destroy()
             self._refresh_rows()
 
-        ttk.Button(window, text=t("add", lang), command=commit).grid(row=7, column=1, sticky="e", padx=8, pady=8)
+        ttk.Button(window, text=t("add", lang), command=commit).grid(row=8, column=1, sticky="e", padx=8, pady=8)
 
     def _zero_limit_models(self, enabled: bool) -> frozenset[str]:
         if not enabled:

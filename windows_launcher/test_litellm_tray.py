@@ -1178,6 +1178,15 @@ def _tk_available() -> bool:
 TK_AVAILABLE: Final = _tk_available()
 
 
+def _entry_by_variable(window: tk.Toplevel, var: tk.StringVar) -> ttk.Entry:
+    found: Final = [
+        entry for entry in _widgets_of(window, ttk.Entry) if str(entry.cget("textvariable")) == str(var)
+    ]
+    if len(found) != 1:
+        raise AssertionError(f"expected one Entry for {var}, found {len(found)}")
+    return found[0]
+
+
 class RealTkTest(unittest.TestCase):
     """Base for tests that drive a real tkinter Launcher against a temp dir."""
 
@@ -1189,13 +1198,23 @@ class RealTkTest(unittest.TestCase):
         self.config_path = self.base / "litellm.config"
         self.log_path = self.base / "litellm.log"
         self._launchers: list[tray.Launcher] = []
+        self._root = tray.tk.Tk()
+        self._root.withdraw()
 
     def tearDown(self) -> None:
         for launcher in self._launchers:
             root = launcher.root
             if isinstance(root, _SnapshotRoot):
                 root = root._inner
-            root.destroy()
+            if root is not self._root:
+                try:
+                    root.destroy()
+                except tray.tk.TclError:
+                    pass
+        try:
+            self._root.destroy()
+        except tray.tk.TclError:
+            pass
         self._folder.cleanup()
 
     def _make_launcher(self, rows: tuple[tray.Deployment, ...] = ()) -> tray.Launcher:
@@ -1210,8 +1229,7 @@ class RealTkTest(unittest.TestCase):
         launcher.lang = settings.language
         launcher.process = FakeProcess()
         launcher.tray = None
-        launcher.root = tray.tk.Tk()
-        launcher.root.withdraw()
+        launcher.root = self._root
         launcher.host = tray.tk.StringVar(value=settings.host)
         launcher.port = tray.tk.StringVar(value=str(settings.port))
         launcher.master_key = tray.tk.StringVar(value=settings.master_key)
@@ -1271,8 +1289,9 @@ class _SnapshotRoot:
         self._callbacks: list[tuple[int, object]] = []
         self.scheduled: list[object] = []
 
-    def after(self, delay: int, callback: object) -> None:
+    def after(self, delay: int, callback: object) -> str:
         self._callbacks.append((delay, callback))
+        return f"after#{len(self._callbacks)}"
 
     def deiconify(self) -> None:
         self._inner.deiconify()
@@ -1281,16 +1300,30 @@ class _SnapshotRoot:
         self._inner.update()
 
     def drain(self) -> None:
-        callbacks = self._callbacks
-        self._callbacks = []
-        for _delay, callback in callbacks:
-            callback()
+        for _round in range(10):
+            callbacks = self._callbacks
+            self._callbacks = []
+            if not callbacks:
+                break
+            for _delay, callback in callbacks:
+                callback()
+            self.update()
+            scheduled = self.scheduled
+            self.scheduled = []
+            for callback in scheduled:
+                callback()
+        self.update()
 
-    def run_scheduled(self) -> None:
-        callbacks = self.scheduled
-        self.scheduled = []
-        for callback in callbacks:
-            callback()
+    def drain_workers(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.drain()
+            self.update()
+            time.sleep(0.02)
+            if not self._callbacks and not self.scheduled:
+                return
+        self.drain()
+        self.update()
 
 
 class CleanStartTest(RealTkTest):
@@ -1866,91 +1899,213 @@ def _widgets_of(widget: object, kind: type) -> list[object]:
     return [found for found in _walk_widgets(widget) if type(found) is kind]
 
 
+def _button_of(window: tk.Toplevel, text: str) -> ttk.Button:
+    return next(button for button in _widgets_of(window, ttk.Button) if str(button.cget("text")) == text)
+
+
+def _tree_of(window: tk.Toplevel) -> ttk.Treeview:
+    return next(tree for tree in _widgets_of(window, ttk.Treeview))
+
+
+def _free_plan_check_of(window: tk.Toplevel) -> ttk.Checkbutton:
+    return next(
+        check
+        for check in _widgets_of(window, ttk.Checkbutton)
+        if str(check.cget("text")) == tray.t("free_plan_check", "en")
+    )
+
+
+def _add_dialog_of(launcher: tray.Launcher) -> tk.Toplevel:
+    launcher._add_row()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        launcher.root.update()
+        found = next(
+            (widget for widget in _walk_widgets(launcher.root) if isinstance(widget, tk.Toplevel)),
+            None,
+        )
+        if found is not None:
+            return found
+        time.sleep(0.01)
+    raise AssertionError("add-model dialog never appeared")
+
+
+class _DialogView:
+    """Typed handle onto the add-model dialog's public inputs and outputs."""
+
+    def __init__(self, window: tk.Toplevel) -> None:
+        self._window = window
+        combos: Final = _widgets_of(window, ttk.Combobox)
+        self._base_url_entry = next(
+            entry for entry in _widgets_of(window, ttk.Entry) if entry.get().startswith("http://")
+        )
+        self._name_entry = next(
+            entry
+            for entry in _widgets_of(window, ttk.Entry)
+            if str(entry.cget("width")) == "48"
+        )
+        self._group_name_entry = next(
+            entry
+            for entry in _widgets_of(window, ttk.Entry)
+            if str(entry.cget("width")) == "30"
+        )
+        self._key_rows_frame = next(
+            frame
+            for frame in _widgets_of(window, ttk.Frame)
+            if any(str(button.cget("text")) == tray.KEY_REMOVE_LABEL for button in _widgets_of(frame, ttk.Button))
+            and any(entry is not frame for entry in _widgets_of(frame, ttk.Entry))
+        )
+        self._model_box = next(box for box in combos if str(box.cget("state")) != "readonly")
+        self.tree = _tree_of(window)
+        self.free_plan_check = _free_plan_check_of(window)
+        self.provider_box = next(box for box in combos if str(box.cget("state")) == "readonly")
+
+    @property
+    def window(self) -> tk.Toplevel:
+        return self._window
+
+    @property
+    def model_box(self) -> ttk.Combobox:
+        return self._model_box
+
+    @property
+    def base_url_entry(self) -> ttk.Entry:
+        return self._base_url_entry
+
+    @property
+    def api_key_entries(self) -> tuple[ttk.Entry, ...]:
+        key_entries: Final = [
+            entry
+            for entry in _widgets_of(self._window, ttk.Entry)
+            if str(entry.cget("width")) == "36" and not entry.get().startswith("http://")
+        ]
+        return tuple(key_entries)
+
+    @property
+    def name_entry(self) -> ttk.Entry:
+        return self._name_entry
+
+    @property
+    def api_key_entry(self) -> ttk.Entry:
+        return self.api_key_entries[0]
+
+    def key_row_count(self) -> int:
+        return len(self.api_key_entries)
+
+    def fill_name(self, value: str) -> None:
+        self.name_entry.insert(0, value)
+
+    def remove_buttons(self) -> tuple[ttk.Button, ...]:
+        return tuple(
+            button
+            for button in _widgets_of(self._window, ttk.Button)
+            if str(button.cget("text")) == tray.KEY_REMOVE_LABEL
+        )
+
+    def add_key_row(self) -> None:
+        plus = next(
+            button
+            for button in _widgets_of(self._window, ttk.Button)
+            if str(button.cget("text")) == tray.KEY_ADD_LABEL
+        )
+        plus.invoke()
+        self._window.update()
+
+    def click_button(self, text: str) -> None:
+        _button_of(self._window, text).invoke()
+
+    def toggle_free_plan(self) -> None:
+        self.free_plan_check.invoke()
+
+    def click_row(self, item: str) -> None:
+        self._window.update()
+        self._window.geometry("900x700+100+100")
+        self._window.update()
+        bbox = self.tree.bbox(item)
+        assert bbox is not None, f"row {item} has no bounding box"
+        _x, y, _width, height = bbox
+        self.tree.event_generate("<Button-1>", x=5, y=y + height // 2)
+        self._window.update()
+
+
+def _api_key_entry(window: tk.Toplevel) -> ttk.Entry:
+    entries: Final = [
+        entry
+        for entry in _widgets_of(window, ttk.Entry)
+        if str(entry.cget("width")) == "36" and not entry.get().startswith("http://")
+    ]
+    if len(entries) != 1:
+        raise AssertionError(f"expected one API key entry, found {len(entries)}")
+    return entries[0]
+
+
+def _set_api_key(window: tk.Toplevel, value: str) -> None:
+    _api_key_entry(window).delete(0, "end")
+    _api_key_entry(window).insert(0, value)
+
+
+def _set_api_key(window: tk.Toplevel, value: str) -> None:
+    _api_key_entry(window).delete(0, "end")
+    _api_key_entry(window).insert(0, value)
+
+
 class AddModelDialogMultiKeyTest(RealTkTest):
-    def _open_add_dialog(self, launcher: tray.Launcher) -> object:
-        launcher._add_row()
-        return next(found for found in _walk_widgets(launcher.root) if isinstance(found, tk.Toplevel))
+    def _fill(self, dialog: _DialogView, key: str = "k1") -> None:
+        dialog.api_key_entry.insert(0, key)
+        dialog.name_entry.insert(0, "main")
+        dialog.model_box.insert(0, "gemini-3.5-flash-lite")
 
     def test_plus_button_registers_multiple_keys_as_separate_deployments(self) -> None:
         launcher = self._make_launcher()
-        window = self._open_add_dialog(launcher)
+        dialog = _DialogView(_add_dialog_of(launcher))
+        self._fill(dialog)
 
-        url_entry = next(entry for entry in _widgets_of(window, ttk.Entry) if entry.get().startswith("http://"))
-        key_entries = [entry for entry in _widgets_of(window, ttk.Entry) if entry is not url_entry]
-        key_entries[0].insert(0, "k1")
-        key_entries[1].insert(0, "main")
-        model_box = next(
-            box for box in _widgets_of(window, ttk.Combobox) if str(box.cget("state")) != "readonly"
-        )
-        model_box.insert(0, "gemini-3.5-flash-lite")
+        dialog.add_key_row()
+        self.assertEqual(len(dialog.api_key_entries), 2)
+        dialog.api_key_entries[1].insert(0, "k2")
+        dialog.add_key_row()
+        self.assertEqual(len(dialog.api_key_entries), 3)
+        dialog.api_key_entries[2].insert(0, "k3")
 
-        plus = next(button for button in _widgets_of(window, ttk.Button) if str(button.cget("text")) == tray.KEY_ADD_LABEL)
-        plus.invoke()
-
-        key_entries = [entry for entry in _widgets_of(window, ttk.Entry) if entry is not url_entry]
-        self.assertEqual(len(key_entries), 4)
-        key_entries[1].insert(0, "k2")
-
-        add_button = next(
-            button
-            for button in _widgets_of(window, ttk.Button)
-            if str(button.cget("text")) == tray.t("add", "en")
-        )
-        add_button.invoke()
+        dialog.click_button(tray.t("add", "en"))
 
         rows = tray.read_deployments(self.config_path)
         self.assertEqual(
-            [(row.model_name, row.model, row.api_key) for row in rows],
+            sorted((row.model_name, row.model, row.api_key) for row in rows),
             [
                 ("main", "gemini/gemini-3.5-flash-lite", "k1"),
                 ("main", "gemini/gemini-3.5-flash-lite", "k2"),
+                ("main", "gemini/gemini-3.5-flash-lite", "k3"),
             ],
         )
 
     def test_minus_button_removes_an_extra_key_row(self) -> None:
         launcher = self._make_launcher()
-        window = self._open_add_dialog(launcher)
+        dialog = _DialogView(_add_dialog_of(launcher))
+        self._fill(dialog)
 
-        url_entry = next(entry for entry in _widgets_of(window, ttk.Entry) if entry.get().startswith("http://"))
-        key_entry, name_entry = [entry for entry in _widgets_of(window, ttk.Entry) if entry is not url_entry][:2]
-        key_entry.insert(0, "k1")
-        name_entry.insert(0, "main")
-        model_box = next(
-            box for box in _widgets_of(window, ttk.Combobox) if str(box.cget("state")) != "readonly"
-        )
-        model_box.insert(0, "gemini-3.5-flash-lite")
-
-        minus_buttons = [
-            button for button in _widgets_of(window, ttk.Button) if str(button.cget("text")) == tray.KEY_REMOVE_LABEL
-        ]
+        minus_buttons = dialog.remove_buttons()
         self.assertEqual(len(minus_buttons), 1)
         self.assertEqual(str(minus_buttons[0].cget("state")), "disabled")
 
-        plus = next(button for button in _widgets_of(window, ttk.Button) if str(button.cget("text")) == tray.KEY_ADD_LABEL)
-        plus.invoke()
-
-        minus_buttons = [
-            button for button in _widgets_of(window, ttk.Button) if str(button.cget("text")) == tray.KEY_REMOVE_LABEL
-        ]
+        dialog.add_key_row()
+        dialog.api_key_entries[1].insert(0, "k2")
+        minus_buttons = dialog.remove_buttons()
         self.assertEqual(len(minus_buttons), 2)
         minus_buttons[1].invoke()
+        dialog.window.update()
 
-        key_entries = [entry for entry in _widgets_of(window, ttk.Entry) if entry is not url_entry]
-        self.assertEqual(len(key_entries), 3)
-        self.assertEqual(key_entries[0].get(), "k1")
+        self.assertEqual(len(dialog.api_key_entries), 1)
+        self.assertEqual(dialog.api_key_entries[0].get(), "k1")
 
-        add_button = next(
-            button
-            for button in _widgets_of(window, ttk.Button)
-            if str(button.cget("text")) == tray.t("add", "en")
-        )
-        add_button.invoke()
+        dialog.click_button(tray.t("add", "en"))
 
         rows = tray.read_deployments(self.config_path)
         self.assertEqual(
             [(row.model_name, row.model, row.api_key) for row in rows],
             [("main", "gemini/gemini-3.5-flash-lite", "k1")],
         )
+
 
 class ZeroLimitModelsTest(unittest.TestCase):
     def test_only_endpoints_with_a_zero_rpm_or_tpm_limit_are_marked(self) -> None:
@@ -1993,11 +2148,11 @@ class AddModelDialogFreePlanTest(RealTkTest):
         return snapshot_root
 
     def _drain_until(self, snapshot_root: _SnapshotRoot, tree: ttk.Treeview, count: int) -> None:
-        deadline = time.monotonic() + 5.0
+        deadline: Final = time.monotonic() + 5.0
         while len(tree.get_children()) < count and time.monotonic() < deadline:
             snapshot_root.drain()
             snapshot_root.update()
-            time.sleep(0.01)
+            time.sleep(0.02)
         self.assertEqual(len(tree.get_children()), count, "timed out waiting for the model tree to fill")
 
     def _stub_fetch(self) -> None:
@@ -2034,12 +2189,11 @@ class AddModelDialogFreePlanTest(RealTkTest):
         snapshot_root = self._queue_root(launcher)
         self._stub_fetch()
 
-        self._free_plan_check(window).invoke()
-        key_entries = [entry for entry in _widgets_of(window, ttk.Entry) if not entry.get().startswith("http://")]
-        key_entries[0].insert(0, "gkey")
+        _api_key_entry(window).insert(0, "gkey")
         self._button(window, tray.t("fetch_models", "en")).invoke()
         self._drain_until(snapshot_root, tree, 2)
 
+        self._free_plan_check(window).invoke()
         self.assertEqual(tuple(tree.item("gemini/gemini-2.5-flash", "tags")), (tray.FREE_PLAN_TAG,))
         self.assertEqual(tuple(tree.item("gemini/gemini-2.5-flash-lite", "tags")), ("unchecked",))
         options_map: Final = dict(tree.tag_configure(tray.FREE_PLAN_TAG))
@@ -2067,8 +2221,7 @@ class AddModelDialogFreePlanTest(RealTkTest):
         tray.fetch_model_info = lambda port, master_key: info_calls.append(port) or original_info(port, master_key)
         self.addCleanup(setattr, tray, "fetch_model_info", original_info)
 
-        key_entries = [entry for entry in _widgets_of(window, ttk.Entry) if not entry.get().startswith("http://")]
-        key_entries[0].insert(0, "gkey")
+        _api_key_entry(window).insert(0, "gkey")
         self._button(window, tray.t("fetch_models", "en")).invoke()
         self._drain_until(snapshot_root, tree, 2)
 
